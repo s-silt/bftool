@@ -11,7 +11,7 @@
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::Arc;
 
 use anyhow::{bail, Context, Result};
@@ -20,6 +20,7 @@ use sha2::{Digest, Sha256};
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
 
+use super::packing::Packing;
 use crate::archive_backup::path_safety::{
     raw_zip_attr_is_link_or_reparse, validate_archive_entry_path,
 };
@@ -31,8 +32,8 @@ use crate::archive_backup::types::{
     ArchiveJobPlan, CompressionPreset, InArchiveManifest, ManifestFileEntry, ZipCodec,
 };
 use crate::archive_backup::{IN_ARCHIVE_MANIFEST_NAME, MANIFEST_SCHEMA};
-use crate::engine::destination::{file_identity, SafeDir};
-use crate::reporter::{ArchivePhase, ArchiveProgressSnapshot, Reporter};
+use crate::engine::destination::file_identity;
+use crate::reporter::Reporter;
 
 /// 超过 4 GiB 减去 64 MiB 压缩膨胀余量时显式启用 64 位 Zip64 Local/Data Descriptor。
 pub const ZIP64_LARGE_FILE_THRESHOLD: u64 = (u32::MAX as u64) - 64 * 1024 * 1024;
@@ -120,39 +121,10 @@ pub fn pack_zip_job(
     let mut zip = ZipWriter::new_stream(outer_writer).set_auto_large_file();
 
     let mut read_buf = vec![0u8; SOURCE_READ_BUF_BYTES];
-    let mut manifest_files = Vec::with_capacity(plan.entries.len());
-    let mut source_bytes_read: u64 = 0;
-
-    // 缓存已打开的源根目录 SafeDir，避免 10,000 小文件反复重开同一根目录句柄
-    let mut open_anchors: std::collections::HashMap<std::path::PathBuf, SafeDir> =
-        std::collections::HashMap::new();
-
-    for (idx, entry) in plan.entries.iter().enumerate() {
+    let mut packing = Packing::new(plan, reporter, &bytes_written);
+    for entry in &plan.entries {
         check_cancel(cancel)?;
-        let anchor_safe = match open_anchors.entry(entry.source_anchor_dir.clone()) {
-            std::collections::hash_map::Entry::Occupied(o) => o.into_mut(),
-            std::collections::hash_map::Entry::Vacant(v) => {
-                v.insert(SafeDir::open(&entry.source_anchor_dir, false)?)
-            }
-        };
-
-        let mut src_file = anchor_safe.read_source_shared(&entry.source_relative_path)?;
-        let pre_id = file_identity(&src_file)?;
-        if pre_id != entry.file_identity {
-            anyhow::bail!(
-                "源文件对象身份在打包前发生变化（{}），中止以防打包错误对象",
-                entry.archive_path
-            );
-        }
-        let pre_meta = src_file.metadata()?;
-        if pre_meta.len() != entry.size {
-            anyhow::bail!(
-                "源文件大小在打包前发生变化（{}：计划 {} 字节，当前 {} 字节）",
-                entry.archive_path,
-                entry.size,
-                pre_meta.len()
-            );
-        }
+        let mut src_file = packing.open_source(entry)?;
 
         let (file_opts, method_label) = resolve_entry_zip_options(
             plan.level,
@@ -177,7 +149,6 @@ pub fn pack_zip_job(
             zip.write_all(&read_buf[..n])
                 .with_context(|| format!("ZIP 流式写入条目失败：{}", entry.archive_path))?;
             entry_read = entry_read.saturating_add(n as u64);
-            source_bytes_read = source_bytes_read.saturating_add(n as u64);
         }
 
         // 读完后复验大小、修改时间与对象身份，防并发修改导致撕裂快照
@@ -201,57 +172,18 @@ pub fn pack_zip_job(
         }
 
         let entry_sha256 = format!("{:X}", entry_hasher.finalize());
-        manifest_files.push(ManifestFileEntry {
-            archive_path: entry.archive_path.clone(),
-            source_index: entry.source_index,
-            source_relative_path: entry
-                .source_relative_path
-                .to_string_lossy()
-                .replace('\\', "/"),
-            size: entry.size,
-            mtime_utc: entry.mtime_utc.clone(),
-            sha256: entry_sha256,
-            compression_method: method_label.to_string(),
-            smart_store_bypassed: entry.smart_store_bypassed,
-        });
-
-        if idx.is_multiple_of(32) || idx + 1 == plan.entries.len() {
-            reporter.on_archive_progress(&ArchiveProgressSnapshot {
-                phase: ArchivePhase::Packing,
-                current_file: entry.archive_path.clone(),
-                files_done: (idx + 1) as u64,
-                files_total: plan.total_files,
-                source_bytes_read,
-                source_bytes_total: plan.total_raw_bytes,
-                archive_bytes_written: bytes_written.load(Ordering::Relaxed),
-            });
-        }
+        packing.record(
+            entry,
+            entry_sha256,
+            method_label,
+            entry.smart_store_bypassed,
+        );
     }
 
     // 汇总并写出包内自包含只读清单 `.bftool-manifest.json` 作为根目录最后一个条目
     check_cancel(cancel)?;
-    let manifest = InArchiveManifest {
-        schema: MANIFEST_SCHEMA.to_string(),
-        version: 2,
-        job_id: plan.job_id.clone(),
-        created_at_utc: Utc::now().to_rfc3339(),
-        format: plan.format,
-        compression_preset: plan.level,
-        zip_codec: plan.zip_codec,
-        smart_store_bypass: plan.smart_store_bypass,
-        layout: plan.layout,
-        source_volumes: plan
-            .source_volumes
-            .iter()
-            .map(|v| v.display_drive.clone())
-            .collect(),
-        target_volume: plan.target_volume.display_drive.clone(),
-        total_files: manifest_files.len() as u64,
-        total_raw_bytes: plan.total_raw_bytes,
-        files: manifest_files,
-    };
-    let manifest_json_bytes = serde_json::to_vec_pretty(&manifest)?;
-    let manifest_sha256 = format!("{:X}", Sha256::digest(&manifest_json_bytes));
+    let (manifest, manifest_json_bytes, manifest_sha256) =
+        packing.manifest(plan.smart_store_bypass)?;
 
     let manifest_opts = SimpleFileOptions::default()
         .compression_method(CompressionMethod::Deflated)

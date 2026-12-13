@@ -191,7 +191,7 @@ pub fn ui(app: &mut App, ui: &mut egui::Ui) {
                 );
                 ui.label(
                     egui::RichText::new(format!(
-                        "剩余可用 {} / 总容量 {}（物理卷 {}）",
+                        "剩余可用 {} / 总容量 {}（逻辑卷 {}）",
                         util::fmt_gb(tv.free_bytes),
                         util::fmt_gb(tv.total_bytes),
                         tv.canonical_id
@@ -208,7 +208,13 @@ pub fn ui(app: &mut App, ui: &mut egui::Ui) {
                 theme::callout_with_tag(ui, theme::OK, theme::OK_SOFT, "跨盘就绪", msg);
             }
             CrossVolumeBanner::Blocked(msg) => {
-                theme::callout_with_tag(ui, theme::DANGER, theme::DANGER_SOFT, "同盘阻断", msg);
+                theme::callout_with_tag(
+                    ui,
+                    theme::DANGER,
+                    theme::DANGER_SOFT,
+                    "隔离检查未通过",
+                    msg,
+                );
             }
             CrossVolumeBanner::Incomplete => {
                 theme::callout_with_tag(

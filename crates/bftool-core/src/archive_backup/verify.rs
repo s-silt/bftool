@@ -55,6 +55,38 @@ fn validate_manifest_schema(manifest: &InArchiveManifest) -> Result<()> {
     Ok(())
 }
 
+fn decode_manifest(
+    manifest_bytes: &[u8],
+    expected_manifest_bytes: Option<&[u8]>,
+    expected_manifest_sha256: Option<&str>,
+    issues: &mut Vec<VerifyIssue>,
+) -> Result<InArchiveManifest> {
+    if let Some(exp_bytes) = expected_manifest_bytes {
+        if manifest_bytes != exp_bytes {
+            issues.push(VerifyIssue {
+                entry_path: IN_ARCHIVE_MANIFEST_NAME.into(),
+                message: "回读到的 .bftool-manifest.json 与内存清单字节不一致".into(),
+            });
+        }
+    }
+    if let Some(exp_sha) = expected_manifest_sha256 {
+        let manifest_sha256 = format!("{:X}", Sha256::digest(manifest_bytes));
+        if !manifest_sha256.eq_ignore_ascii_case(exp_sha) {
+            issues.push(VerifyIssue {
+                entry_path: IN_ARCHIVE_MANIFEST_NAME.into(),
+                message: format!(
+                    "包内清单 SHA-256 与收据锚点不符：预期 {exp_sha}，实际 {manifest_sha256}"
+                ),
+            });
+        }
+    }
+
+    let manifest: InArchiveManifest =
+        serde_json::from_slice(manifest_bytes).context("解析包内 .bftool-manifest.json 失败")?;
+    validate_manifest_schema(&manifest)?;
+    Ok(manifest)
+}
+
 /// 内部校验结果（供 `VerifyingStage` 回读校验与公开 `verify_archive_file` 复用）。
 pub(crate) struct StructuralVerifyOutcome {
     pub manifest: InArchiveManifest,
@@ -62,9 +94,33 @@ pub(crate) struct StructuralVerifyOutcome {
     pub issues: Vec<VerifyIssue>,
 }
 
+/// 暂存回读、独立验包和中断恢复共用同一格式分派。
+pub(super) fn verify_structure(
+    format: ArchiveFormat,
+    file: &mut File,
+    mode: VerifyMode,
+    expected_manifest_bytes: Option<&[u8]>,
+    expected_manifest_sha256: Option<&str>,
+    cancel: &AtomicBool,
+    reporter: &dyn Reporter,
+) -> Result<StructuralVerifyOutcome> {
+    let verify = match format {
+        ArchiveFormat::Zip => verify_zip_structure_and_manifest,
+        ArchiveFormat::TarZst => verify_tar_zst_structure_and_manifest,
+    };
+    verify(
+        file,
+        mode,
+        expected_manifest_bytes,
+        expected_manifest_sha256,
+        cancel,
+        reporter,
+    )
+}
+
 /// 校验 `.zip` 中央目录结构、UTF-8 Bit 11、包内 `.bftool-manifest.json` 以及（Deep 模式下）
 /// 纯 Rust 流式全量解压重算原始 `SHA-256`（不落盘，强制防解压炸弹字节上限）。
-pub(crate) fn verify_zip_structure_and_manifest(
+fn verify_zip_structure_and_manifest(
     file: &mut File,
     mode: VerifyMode,
     expected_manifest_bytes: Option<&[u8]>,
@@ -118,30 +174,12 @@ pub(crate) fn verify_zip_structure_and_manifest(
         }
         out
     };
-    let manifest_sha256 = format!("{:X}", Sha256::digest(&manifest_bytes));
-
-    if let Some(exp_bytes) = expected_manifest_bytes {
-        if manifest_bytes.as_slice() != exp_bytes {
-            issues.push(VerifyIssue {
-                entry_path: IN_ARCHIVE_MANIFEST_NAME.into(),
-                message: "回读到的 .bftool-manifest.json 与内存清单字节不一致".into(),
-            });
-        }
-    }
-    if let Some(exp_sha) = expected_manifest_sha256 {
-        if !manifest_sha256.eq_ignore_ascii_case(exp_sha) {
-            issues.push(VerifyIssue {
-                entry_path: IN_ARCHIVE_MANIFEST_NAME.into(),
-                message: format!(
-                    "包内清单 SHA-256 与收据锚点不符：预期 {exp_sha}，实际 {manifest_sha256}"
-                ),
-            });
-        }
-    }
-
-    let manifest: InArchiveManifest =
-        serde_json::from_slice(&manifest_bytes).context("解析包内 .bftool-manifest.json 失败")?;
-    validate_manifest_schema(&manifest)?;
+    let manifest = decode_manifest(
+        &manifest_bytes,
+        expected_manifest_bytes,
+        expected_manifest_sha256,
+        &mut issues,
+    )?;
 
     let mut expected_map: BTreeMap<&str, &crate::archive_backup::types::ManifestFileEntry> =
         BTreeMap::new();
@@ -299,7 +337,7 @@ pub(crate) fn verify_zip_structure_and_manifest(
 
 /// 校验 `.tar.zst`（流式解帧校验 Zstd XXH64 + TAR 头校验和 + `.bftool-manifest.json` 1-to-1 比对；
 /// Deep 模式下同步逐文件重算原始 `SHA-256` 且强制限制每条目字节上限）。
-pub(crate) fn verify_tar_zst_structure_and_manifest(
+fn verify_tar_zst_structure_and_manifest(
     file: &mut File,
     mode: VerifyMode,
     expected_manifest_bytes: Option<&[u8]>,
@@ -448,30 +486,12 @@ pub(crate) fn verify_tar_zst_structure_and_manifest(
     }
 
     let manifest_bytes = manifest_bytes.context("压缩包缺少自包含清单 .bftool-manifest.json")?;
-    let manifest_sha256 = format!("{:X}", Sha256::digest(&manifest_bytes));
-
-    if let Some(exp_bytes) = expected_manifest_bytes {
-        if manifest_bytes.as_slice() != exp_bytes {
-            issues.push(VerifyIssue {
-                entry_path: IN_ARCHIVE_MANIFEST_NAME.into(),
-                message: "回读到的 .bftool-manifest.json 与内存清单字节不一致".into(),
-            });
-        }
-    }
-    if let Some(exp_sha) = expected_manifest_sha256 {
-        if !manifest_sha256.eq_ignore_ascii_case(exp_sha) {
-            issues.push(VerifyIssue {
-                entry_path: IN_ARCHIVE_MANIFEST_NAME.into(),
-                message: format!(
-                    "包内清单 SHA-256 与收据锚点不符：预期 {exp_sha}，实际 {manifest_sha256}"
-                ),
-            });
-        }
-    }
-
-    let manifest: InArchiveManifest =
-        serde_json::from_slice(&manifest_bytes).context("解析包内 .bftool-manifest.json 失败")?;
-    validate_manifest_schema(&manifest)?;
+    let manifest = decode_manifest(
+        &manifest_bytes,
+        expected_manifest_bytes,
+        expected_manifest_sha256,
+        &mut issues,
+    )?;
 
     let mut files_checked = 0u64;
     let mut expected_set = std::collections::HashSet::with_capacity(manifest.files.len());
@@ -559,11 +579,8 @@ pub fn verify_archive_file(
     });
 
     // 1. 外层 SHA-256 全量校验
-    let mut hashed_bytes = 0u64;
     let (actual_len, actual_outer_sha256) =
-        hash_file_stream(&mut file, false, Some(file_len), cancel, |delta| {
-            hashed_bytes = hashed_bytes.saturating_add(delta);
-        })?;
+        hash_file_stream(&mut file, false, Some(file_len), cancel, |_| {})?;
 
     let mut issues = Vec::new();
     let mut expected_outer = None;
@@ -595,24 +612,15 @@ pub fn verify_archive_file(
     // 2. 结构 + 清单 + （Deep 模式下）流式全量解压校验
     let mut files_checked = 0u64;
     let mut total_raw_bytes = 0u64;
-    let structural = match format {
-        ArchiveFormat::Zip => verify_zip_structure_and_manifest(
-            &mut file,
-            mode,
-            None,
-            expected_manifest_sha,
-            cancel,
-            reporter,
-        ),
-        ArchiveFormat::TarZst => verify_tar_zst_structure_and_manifest(
-            &mut file,
-            mode,
-            None,
-            expected_manifest_sha,
-            cancel,
-            reporter,
-        ),
-    };
+    let structural = verify_structure(
+        format,
+        &mut file,
+        mode,
+        None,
+        expected_manifest_sha,
+        cancel,
+        reporter,
+    );
     match structural {
         Ok(outcome) => {
             files_checked = outcome.files_checked;
@@ -634,19 +642,15 @@ pub fn verify_archive_file(
     drop(file);
 
     // 3. 可选 Bandizip 外部交叉验包（核心校验始终独立完成）
-    let bandizip_test = if run_bandizip {
-        if let Some(bz) = bandizip.filter(|b| b.can_cli_test()) {
-            let res = verify_with_bandizip_cli(bz, archive_path, cancel)?;
-            if !res.ok {
-                issues.push(VerifyIssue {
-                    entry_path: file_name.to_string(),
-                    message: format!("Bandizip (bz.exe t) 外部交叉验包失败：{}", res.summary),
-                });
-            }
-            Some(res)
-        } else {
-            None
+    let bandizip_test = if let Some(bz) = bandizip.filter(|b| run_bandizip && b.can_cli_test()) {
+        let res = verify_with_bandizip_cli(bz, archive_path, cancel)?;
+        if !res.ok {
+            issues.push(VerifyIssue {
+                entry_path: file_name.to_string(),
+                message: format!("Bandizip (bz.exe t) 外部交叉验包失败：{}", res.summary),
+            });
         }
+        Some(res)
     } else {
         None
     };
@@ -678,192 +682,203 @@ pub fn verify_archive_file(
     })
 }
 
-/// 崩溃恢复（Stage 1 复核 S2 项）：
-/// 针对存在 `staged.json` 但缺失 `receipt.json` 的任务目录，先持排他锁，再按 `stage_file_identity`
-/// 在 `target_dir` 中检索已重命名的孤儿压缩包：
-/// - 若命中且字节数匹配：补写 `Completed (recovered = true)` 收据；
-/// - 若未命中：仅清理 `stage/` 下符合命名格式的受管 `.part`/`.bftool-meta-tmp` 并补写 `Interrupted` 收据。
+// 仅处理由当前协议生成的受管文件，不能因收据不可读就假定它不存在。
+fn receipt_missing(dir: &SafeDir) -> bool {
+    dir.read_regular(Path::new("receipt.json")).is_err_and(|e| {
+        e.downcast_ref::<std::io::Error>()
+            .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+    })
+}
+
+fn recovery_record<T: serde::de::DeserializeOwned>(dir: &SafeDir, name: &str) -> Option<(File, T)> {
+    // 保持元数据句柄直到恢复结束。异常超大记录保留待人工核实。
+    const LIMIT: u64 = 1024 * 1024;
+    let mut f = dir.read_regular(Path::new(name)).ok()?;
+    let mut data = Vec::new();
+    (&mut f).take(LIMIT + 1).read_to_end(&mut data).ok()?;
+    if data.len() as u64 > LIMIT {
+        return None;
+    }
+    Some((f, serde_json::from_slice(&data).ok()?))
+}
+
+fn valid_recovery_pair(name: &std::ffi::OsStr, job: &JobRecord, anchor: &StagedAnchor) -> bool {
+    let requested = &job.requested_archive_name;
+    let is_hash = |s: &str| s.len() == 64 && s.bytes().all(|c| c.is_ascii_hexdigit());
+    // create_owned_stage_file: <requested>.<pid>.<nanos>.<sequence>.part
+    let Some(suffix) = anchor
+        .stage_part_name
+        .strip_prefix(requested)
+        .and_then(|s| s.strip_prefix('.'))
+        .and_then(|s| s.strip_suffix(".part"))
+    else {
+        return false;
+    };
+    let mut fields = suffix.split('.');
+    let managed = (0..3).all(|_| {
+        fields.next().is_some_and(|f| {
+            !f.is_empty() && f.bytes().all(|c| c.is_ascii_digit()) && f.parse::<u128>().is_ok()
+        })
+    }) && fields.next().is_none();
+    managed
+        && job.protocol == PROTOCOL_ID
+        && anchor.protocol == PROTOCOL_ID
+        && job.version == 2
+        && anchor.version == 2
+        && name == job.job_id.as_str()
+        && job.job_id == anchor.job_id
+        && job.format == anchor.format
+        && job.expected_files == anchor.total_files
+        && job.expected_raw_bytes == anchor.total_raw_bytes
+        && requested == &anchor.requested_archive_name
+        && !requested.contains('/')
+        && validate_archive_entry_path(requested, false).is_ok()
+        && ArchiveFormat::detect_from_name(requested) == Some(job.format)
+        && !anchor.stage_file_identity.is_empty()
+        && anchor.archive_bytes > 0
+        && is_hash(&anchor.outer_sha256)
+        && is_hash(&anchor.manifest_sha256)
+}
+
+fn check_recovery_file(file: &mut File, anchor: &StagedAnchor, cancel: &AtomicBool) -> Result<()> {
+    if file_identity(file)? != anchor.stage_file_identity
+        || file.metadata()?.len() != anchor.archive_bytes
+    {
+        bail!("恢复对象身份或大小不符");
+    }
+    let (_, hash) = hash_file_stream(file, false, Some(anchor.archive_bytes), cancel, |_| {})?;
+    if !hash.eq_ignore_ascii_case(&anchor.outer_sha256) {
+        bail!("恢复对象哈希不符");
+    }
+    let checked = verify_structure(
+        anchor.format,
+        file,
+        VerifyMode::Fast,
+        None,
+        Some(&anchor.manifest_sha256),
+        cancel,
+        &crate::reporter::NoopReporter,
+    )?;
+    if !checked.issues.is_empty()
+        || checked.manifest.job_id != anchor.job_id
+        || checked.manifest.format != anchor.format
+        || checked.manifest.total_files != anchor.total_files
+        || checked.manifest.total_raw_bytes != anchor.total_raw_bytes
+    {
+        bail!("恢复对象清单不符");
+    }
+    check_cancel(cancel)
+}
+
+/// 缺失或损坏的锚点、未确认归属的暂存文件均原样保留。合法孤儿只在持锁时恢复。
 pub(crate) fn recover_interrupted_jobs(target_safe: &SafeDir, cancel: &AtomicBool) -> Result<()> {
     check_cancel(cancel)?;
-    let Ok(ns) = target_safe.open_existing_dir(Path::new(BACKUP_NAMESPACE)) else {
+    let Ok(jobs_dir) = target_safe.open_existing_dir(&Path::new(BACKUP_NAMESPACE).join("jobs"))
+    else {
         return Ok(());
     };
-    let Ok(jobs_dir) = ns.open_existing_dir(Path::new("jobs")) else {
-        return Ok(());
-    };
-
-    let job_names = jobs_dir.list_entries_checked(|| check_cancel(cancel))?;
-    for os_job in job_names {
+    for os_job in jobs_dir.list_entries_checked(|| check_cancel(cancel))? {
         check_cancel(cancel)?;
         let Ok(job_dir) = jobs_dir.open_existing_dir(Path::new(&os_job)) else {
             continue;
         };
-        // 已落盘 receipt.json 的任务无需恢复
-        if job_dir.read_regular(Path::new("receipt.json")).is_ok() {
+        if !receipt_missing(&job_dir) {
             continue;
         }
-        // 获取任务排他锁：若正在运行中则跳过，绝不干扰活跃写入任务
-        let Ok(_lock) = job_dir.lock_exclusive(Path::new("job.lock")) else {
+        let Some((_job_file, job)) = recovery_record::<JobRecord>(&job_dir, "job.json") else {
             continue;
         };
-        // 双检 receipt.json
-        if job_dir.read_regular(Path::new("receipt.json")).is_ok() {
+        let Some((_staged_file, anchor)) = recovery_record::<StagedAnchor>(&job_dir, "staged.json")
+        else {
+            continue;
+        };
+        if !valid_recovery_pair(&os_job, &job, &anchor) {
+            continue;
+        }
+        let Ok(_lock) = job_dir.open_recovery_file(Path::new("job.lock"), false) else {
+            continue;
+        };
+        if !receipt_missing(&job_dir) {
             continue;
         }
 
-        let staged: Option<StagedAnchor> = job_dir
-            .read_regular(Path::new("staged.json"))
-            .ok()
-            .and_then(|mut f| {
-                let mut bytes = Vec::new();
-                f.read_to_end(&mut bytes).ok()?;
-                serde_json::from_slice(&bytes).ok()
-            });
-
-        if let Some(anchor) = staged {
-            // 按 FileIdentity 扫描 target_dir 寻找重命名成功但写收据前掉电的压缩包
-            let mut matched_name: Option<String> = None;
-            if let Ok(target_entries) = target_safe.list_entries_checked(|| check_cancel(cancel)) {
-                for cand in target_entries {
-                    let Some(cname) = cand.to_str() else {
-                        continue;
-                    };
-                    if ArchiveFormat::detect_from_name(cname) != Some(anchor.format) {
-                        continue;
-                    }
-                    if let Ok(f) = target_safe.read_regular(Path::new(cname)) {
-                        if let (Ok(id), Ok(meta)) = (file_identity(&f), f.metadata()) {
-                            if id == anchor.stage_file_identity
-                                && meta.len() == anchor.archive_bytes
-                            {
-                                matched_name = Some(cname.to_string());
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-
-            if let Some(published_name) = matched_name {
-                let receipt = JobReceipt {
-                    protocol: PROTOCOL_ID.to_string(),
-                    version: 2,
-                    job_id: anchor.job_id.clone(),
-                    state: JobState::Completed,
-                    recovered: true,
-                    finished_at_utc: Utc::now().to_rfc3339(),
-                    format: anchor.format,
-                    published_archive_name: Some(published_name),
-                    published_file_identity: Some(anchor.stage_file_identity),
-                    archive_bytes: anchor.archive_bytes,
-                    total_files: anchor.total_files,
-                    total_raw_bytes: anchor.total_raw_bytes,
-                    outer_sha256: Some(anchor.outer_sha256),
-                    manifest_sha256: Some(anchor.manifest_sha256),
-                    error_message: None,
-                    bandizip_test: None,
-                };
-                if let Ok(bytes) = serde_json::to_vec_pretty(&receipt) {
-                    let _ = job_dir.write_metadata_new(Path::new("receipt.json"), &bytes);
-                }
-                let _ = job_dir.remove_empty_child_dir(std::ffi::OsStr::new("stage"));
+        // 寻找已发布对象时只对身份匹配的候选做完整回读，并持有该对象直至写完收据。
+        let mut published = None;
+        for entry in target_safe.list_entries_checked(|| check_cancel(cancel))? {
+            check_cancel(cancel)?;
+            let Some(name) = entry.to_str() else { continue };
+            if ArchiveFormat::detect_from_name(name) != Some(anchor.format) {
                 continue;
             }
-
-            // 未在 target_dir 找到已发布包 -> 仅清理与 staged.json 记录的 FileIdentity 精确匹配的受管 .part，绝不误删未知文件
-            if let Ok(stage_dir) = job_dir.open_existing_dir(Path::new("stage")) {
-                if let Ok(stage_entries) = stage_dir.list_entries_checked(|| check_cancel(cancel)) {
-                    for se in stage_entries {
-                        if let Some(sname) = se.to_str() {
-                            if sname == anchor.stage_part_name {
-                                if let Ok(f) = stage_dir.read_regular(Path::new(sname)) {
-                                    let matches_id = file_identity(&f)
-                                        .is_ok_and(|id| id == anchor.stage_file_identity);
-                                    drop(f);
-                                    if matches_id {
-                                        let _ = stage_dir.remove_regular(Path::new(sname));
-                                    }
-                                }
-                            }
-                        }
-                    }
+            if let Ok(mut file) = target_safe.read_regular(Path::new(name)) {
+                if check_recovery_file(&mut file, &anchor, cancel).is_ok() {
+                    published = Some((name.to_owned(), file));
+                    break;
                 }
-            }
-            let _ = job_dir.remove_empty_child_dir(std::ffi::OsStr::new("stage"));
-            let receipt = JobReceipt {
-                protocol: PROTOCOL_ID.to_string(),
-                version: 2,
-                job_id: anchor.job_id,
-                state: JobState::Interrupted,
-                recovered: true,
-                finished_at_utc: Utc::now().to_rfc3339(),
-                format: anchor.format,
-                published_archive_name: None,
-                published_file_identity: None,
-                archive_bytes: 0,
-                total_files: anchor.total_files,
-                total_raw_bytes: anchor.total_raw_bytes,
-                outer_sha256: None,
-                manifest_sha256: None,
-                error_message: Some("任务在发布前异常中断，已安全清理孤儿暂存文件".into()),
-                bandizip_test: None,
-            };
-            if let Ok(bytes) = serde_json::to_vec_pretty(&receipt) {
-                let _ = job_dir.write_metadata_new(Path::new("receipt.json"), &bytes);
-            }
-        } else {
-            // 尚未写到 staged.json 即强杀：仅清理 stage/ 下受管 .part 并写 Interrupted 收据
-            if let Ok(stage_dir) = job_dir.open_existing_dir(Path::new("stage")) {
-                if let Ok(stage_entries) = stage_dir.list_entries_checked(|| check_cancel(cancel)) {
-                    for se in stage_entries {
-                        if let Some(sname) = se.to_str() {
-                            if sname.ends_with(".part") || sname.ends_with(".bftool-meta-tmp") {
-                                let _ = stage_dir.remove_regular(Path::new(sname));
-                            }
-                        }
-                    }
-                }
-            }
-            let _ = job_dir.remove_empty_child_dir(std::ffi::OsStr::new("stage"));
-            let job_meta: Option<JobRecord> = job_dir
-                .read_regular(Path::new("job.json"))
-                .ok()
-                .and_then(|mut f| {
-                    let mut buf = Vec::new();
-                    f.read_to_end(&mut buf).ok()?;
-                    serde_json::from_slice(&buf).ok()
-                });
-            let (job_id, format, total_files, total_raw_bytes) = match job_meta {
-                Some(r) => (r.job_id, r.format, r.expected_files, r.expected_raw_bytes),
-                None => (
-                    os_job.to_string_lossy().into_owned(),
-                    ArchiveFormat::Zip,
-                    0,
-                    0,
-                ),
-            };
-            let receipt = JobReceipt {
-                protocol: PROTOCOL_ID.to_string(),
-                version: 2,
-                job_id,
-                state: JobState::Interrupted,
-                recovered: true,
-                finished_at_utc: Utc::now().to_rfc3339(),
-                format,
-                published_archive_name: None,
-                published_file_identity: None,
-                archive_bytes: 0,
-                total_files,
-                total_raw_bytes,
-                outer_sha256: None,
-                manifest_sha256: None,
-                error_message: Some("任务在生成暂存锚点前异常中断，已安全清理孤儿暂存文件".into()),
-                bandizip_test: None,
-            };
-            if let Ok(bytes) = serde_json::to_vec_pretty(&receipt) {
-                let _ = job_dir.write_metadata_new(Path::new("receipt.json"), &bytes);
             }
         }
+        check_cancel(cancel)?;
+        let mut receipt = JobReceipt {
+            protocol: PROTOCOL_ID.to_string(),
+            version: 2,
+            job_id: anchor.job_id.clone(),
+            state: JobState::Interrupted,
+            recovered: true,
+            finished_at_utc: Utc::now().to_rfc3339(),
+            format: anchor.format,
+            published_archive_name: None,
+            published_file_identity: None,
+            archive_bytes: 0,
+            total_files: anchor.total_files,
+            total_raw_bytes: anchor.total_raw_bytes,
+            outer_sha256: None,
+            manifest_sha256: None,
+            error_message: None,
+            bandizip_test: None,
+        };
+        let mut to_discard = None;
+        if let Some((name, _)) = &published {
+            receipt.state = JobState::Completed;
+            receipt.published_archive_name = Some(name.clone());
+            receipt.published_file_identity = Some(anchor.stage_file_identity);
+            receipt.archive_bytes = anchor.archive_bytes;
+            receipt.outer_sha256 = Some(anchor.outer_sha256);
+            receipt.manifest_sha256 = Some(anchor.manifest_sha256);
+        } else {
+            let Ok(stage) = job_dir.open_existing_dir(Path::new("stage")) else {
+                continue;
+            };
+            let Ok(mut file) = stage.open_recovery_file(Path::new(&anchor.stage_part_name), true)
+            else {
+                continue;
+            };
+            if check_recovery_file(&mut file, &anchor, cancel).is_err() {
+                check_cancel(cancel)?;
+                continue;
+            }
+            stage.require_current_binding()?;
+            receipt.error_message = Some("任务在发布前中断，未发布压缩包".into());
+            to_discard = Some((stage, file));
+        }
+        // 先持久化状态，再尽力清理同一对象。收据失败时保留证据，下一轮可重试。
+        check_cancel(cancel)?;
+        if !receipt_missing(&job_dir) {
+            continue;
+        }
+        if job_dir
+            .write_metadata_new(
+                Path::new("receipt.json"),
+                &serde_json::to_vec_pretty(&receipt)?,
+            )
+            .is_err()
+        {
+            target_safe.require_current_binding()?;
+            continue;
+        }
+        if let Some((_stage, file)) = to_discard {
+            let _ = SafeDir::discard_owned_stage_file(&file);
+        }
+        let _ = job_dir.remove_empty_child_dir(std::ffi::OsStr::new("stage"));
     }
     Ok(())
 }
@@ -878,10 +893,16 @@ pub fn list_archive_history(
         return Ok(Vec::new());
     }
     let target_safe = SafeDir::open(target_dir, false)?;
-    let _ = recover_interrupted_jobs(&target_safe, cancel);
+    // 非本地卷或无法固定目录时仍可读取历史，不触发恢复写入。
+    if let Ok((pinned, suffix)) = super::guard::CheckedTarget::pin(target_dir) {
+        if suffix.as_os_str().is_empty() && pinned.dir.identity()? == target_safe.identity()? {
+            let _ = recover_interrupted_jobs(&pinned.dir, cancel);
+            check_cancel(cancel)?;
+            pinned.check_binding()?;
+        }
+    }
 
     let mut records = Vec::new();
-    let mut tracked_names = std::collections::HashSet::new();
 
     if let Ok(ns) = target_safe.open_existing_dir(Path::new(BACKUP_NAMESPACE)) {
         if let Ok(jobs_dir) = ns.open_existing_dir(Path::new("jobs")) {
@@ -906,7 +927,6 @@ pub fn list_archive_history(
                 let Some(ref archive_name) = receipt.published_archive_name else {
                     continue;
                 };
-                tracked_names.insert(archive_name.to_ascii_lowercase());
                 let archive_path = target_dir.join(archive_name);
                 let archive_exists = target_safe.read_regular(Path::new(archive_name)).is_ok();
                 records.push(ArchiveHistoryRecord {
@@ -984,4 +1004,55 @@ pub fn verify_backup_target(
         reports.push(rep);
     }
     Ok(reports)
+}
+
+#[test]
+fn recovery_requires_same_object_bytes_and_embedded_job() {
+    use crate::archive_backup::pack_zip::{pack_zip_synthetic_stream, SyntheticStreamEntry};
+    let mut file = tempfile::tempfile().unwrap();
+    let cancel = std::sync::Arc::new(AtomicBool::new(false));
+    let packed = pack_zip_synthetic_stream(
+        "job-1",
+        [SyntheticStreamEntry {
+            archive_path: "a.txt".into(),
+            bytes: vec![1],
+            force_large_file_flag: false,
+        }],
+        Default::default(),
+        Default::default(),
+        &mut file,
+        &cancel,
+    )
+    .unwrap();
+    let anchor = StagedAnchor {
+        protocol: PROTOCOL_ID.into(),
+        version: 2,
+        job_id: "job-1".into(),
+        staged_at_utc: packed.manifest.created_at_utc,
+        format: ArchiveFormat::Zip,
+        requested_archive_name: "example.zip".into(),
+        stage_part_name: "example.zip.1.2.3.part".into(),
+        stage_file_identity: file_identity(&file).unwrap(),
+        archive_bytes: packed.archive_bytes,
+        outer_sha256: packed.outer_sha256,
+        manifest_sha256: packed.manifest_sha256,
+        total_files: 1,
+        total_raw_bytes: 1,
+    };
+    file.rewind().unwrap();
+    check_recovery_file(&mut file, &anchor, &cancel).unwrap();
+    for field in ["identity", "outer", "manifest", "job"] {
+        let mut wrong = anchor.clone();
+        match field {
+            "identity" => wrong.stage_file_identity.push('0'),
+            "outer" => wrong.outer_sha256 = "0".repeat(64),
+            "manifest" => wrong.manifest_sha256 = "0".repeat(64),
+            _ => wrong.job_id = "job-2".into(),
+        }
+        file.rewind().unwrap();
+        assert!(
+            check_recovery_file(&mut file, &wrong, &cancel).is_err(),
+            "{field}"
+        );
+    }
 }

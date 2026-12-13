@@ -270,6 +270,9 @@ pub struct ArchiveJobPlan {
     pub total_files: u64,
     pub total_raw_bytes: u64,
     pub smart_store_files: u64,
+    /// 对应 sources 顺序。旧计划缺少目录身份时必须重新预览。
+    #[serde(default)]
+    pub source_root_ids: Vec<String>,
     pub source_volumes: Vec<VolumeIdentity>,
     pub target_volume: VolumeIdentity,
 }
@@ -278,6 +281,9 @@ pub struct ArchiveJobPlan {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ArchiveBackupBatchPlan {
     pub request: ArchiveBackupRequest,
+    /// 预览时目标目录或最近已存在祖先的对象身份。
+    #[serde(default)]
+    pub target_anchor_id: Option<String>,
     pub target_volume: Option<VolumeIdentity>,
     pub source_checks: Vec<CrossVolumeStatus>,
     pub jobs: Vec<ArchiveJobPlan>,

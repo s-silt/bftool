@@ -1,13 +1,9 @@
-//! 后台任务:在独立线程跑长任务(archive/verify/plan),UI 轮询结果——**绝不在 UI 线程跑**。
-//! 取消用 `Arc<AtomicBool>`,闭包内把 `&AtomicBool` 传给 core,在**项目边界**生效。(Spec D §3/§4.5)
-//!
-//! 泛型 `T`:run/verify 回传 `String` 摘要,plan 回传结构化 `ArchivePlan`——同一原语两用。
+//! GUI 后台任务。工作线程通过 JoinHandle 返回结果，UI 轮询完成状态并取走一次结果。
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::thread::JoinHandle;
 
-/// 任务最终结果(Done 携带 `T`;Failed 携带展开后的错误链文案)。
 #[derive(Debug)]
 pub enum TaskOutcome<T> {
     Done(T),
@@ -16,126 +12,72 @@ pub enum TaskOutcome<T> {
 
 pub struct BackgroundTask<T> {
     cancel: Arc<AtomicBool>,
-    handle: Option<JoinHandle<()>>,
-    result: Arc<Mutex<Option<TaskOutcome<T>>>>,
-    /// Drop 时是否允许 detach(不 join)。默认 false = 写任务(archive run)必须 join 保数据不变量;
-    /// 只读任务(plan 预览 / find 查询,不写盘)置 true,使关窗时不被慢速/掉线网络盘的阻塞读拖住 UI。
-    /// (review-r3 round3)
+    handle: Option<JoinHandle<TaskOutcome<T>>>,
     detach_on_drop: bool,
 }
 
 impl<T: Send + 'static> BackgroundTask<T> {
-    /// 起一个后台线程跑 `f`（接收共享 `Arc<AtomicBool>` 取消标志，供 `bftool-core` 流式管线使用）。
     pub fn spawn_arc<F>(f: F) -> Self
     where
         F: FnOnce(Arc<AtomicBool>) -> anyhow::Result<T> + Send + 'static,
     {
         let cancel = Arc::new(AtomicBool::new(false));
-        let result = Arc::new(Mutex::new(None));
-        let cancel_t = Arc::clone(&cancel);
-        let result_t = Arc::clone(&result);
-        let handle = std::thread::spawn(move || {
-            let outcome = match f(cancel_t) {
-                Ok(v) => TaskOutcome::Done(v),
-                Err(e) => TaskOutcome::Failed(format!("{:#}", e)),
-            };
-            if let Ok(mut slot) = result_t.lock() {
-                *slot = Some(outcome);
-            }
+        let flag = Arc::clone(&cancel);
+        let handle = std::thread::spawn(move || match f(flag) {
+            Ok(value) => TaskOutcome::Done(value),
+            Err(err) => TaskOutcome::Failed(format!("{err:#}")),
         });
         Self {
             cancel,
             handle: Some(handle),
-            result,
             detach_on_drop: false,
         }
     }
 
-    /// 起一个后台线程跑 `f`(`f` 收到 cancel 标志,可在项目边界检查)。
     pub fn spawn<F>(f: F) -> Self
     where
         F: FnOnce(&AtomicBool) -> anyhow::Result<T> + Send + 'static,
     {
-        let cancel = Arc::new(AtomicBool::new(false));
-        let result = Arc::new(Mutex::new(None));
-        let cancel_t = Arc::clone(&cancel);
-        let result_t = Arc::clone(&result);
-        let handle = std::thread::spawn(move || {
-            let outcome = match f(&cancel_t) {
-                Ok(v) => TaskOutcome::Done(v),
-                // {:#} 展开 anyhow 的错误链(含 context),保留"怎么修"链路。
-                Err(e) => TaskOutcome::Failed(format!("{:#}", e)),
-            };
-            if let Ok(mut slot) = result_t.lock() {
-                *slot = Some(outcome);
-            }
-        });
-        Self {
-            cancel,
-            handle: Some(handle),
-            result,
-            detach_on_drop: false,
-        }
+        Self::spawn_arc(move |cancel| f(&cancel))
     }
 
-    /// 标记为「只读任务」:Drop 时允许 detach(不 join)。仅用于 plan 预览 / find 查询这类
-    /// **绝不写盘**的任务 —— 它们卡在慢速/掉线网络盘的阻塞读时,关窗不应让 UI 线程陪着 join 挂死;
-    /// 线程随进程退出被回收,且只持有 cfg 克隆与 mpsc 发送端(通道关闭时 send 静默失败),detach 安全。
-    /// **绝不可**用于 archive run 等写任务(那必须 join,见 Drop 注释的 AR-01 不变量)。(review-r3 round3)
+    /// 仅用于不写盘的预览，允许关窗时跳过等待阻塞的读取操作。
     pub fn detachable(mut self) -> Self {
         self.detach_on_drop = true;
         self
     }
 
-    /// 请求取消(置位标志;core 在分块与项目边界读到后安全收尾)。
     pub fn request_cancel(&self) {
         self.cancel.store(true, Ordering::Release);
     }
 
-    /// 是否已请求取消(UI 据此把「取消」按钮置灰为"取消中…")。
     pub fn cancel_requested(&self) -> bool {
         self.cancel.load(Ordering::Acquire)
     }
 
-    /// 线程是否已结束(UI 每帧轮询;true 后可 take_outcome)。
     pub fn is_finished(&self) -> bool {
-        self.handle
-            .as_ref()
-            .map(|h| h.is_finished())
-            .unwrap_or(true)
+        self.handle.as_ref().is_none_or(JoinHandle::is_finished)
     }
 
-    /// 取走最终结果(join 线程)。仅在 is_finished 后调用;重复调用返回 None。
+    /// UI 应在 is_finished 返回 true 后调用，避免阻塞。
     pub fn take_outcome(&mut self) -> Option<TaskOutcome<T>> {
-        let join_result = self.handle.take().map(|h| h.join());
-        let outcome = self.result.lock().ok().and_then(|mut s| s.take());
-        // 若线程 join 返回 Err 且 result 为 None，说明任务 panic 了
-        if outcome.is_none() {
-            if let Some(Err(_)) = join_result {
-                return Some(TaskOutcome::Failed("后台任务崩溃（内部错误）".to_string()));
-            }
-        }
-        outcome
+        let handle = self.handle.take()?;
+        Some(
+            handle
+                .join()
+                .unwrap_or_else(|_| TaskOutcome::Failed("后台任务崩溃（内部错误）".into())),
+        )
     }
 }
 
-/// Drop 时**先置取消**;写任务再 **join**(不 detach),只读任务可 detach。
-/// 为什么写任务 join 而非 detach:与 core 的 AR-01 不变式一致——绝不让后台线程在进程/视图撤销后
-/// 还继续改动半移动状态的归档(否则可能在退出后写坏盘/索引)。数据完整性 > 即时关闭。
-/// 已知代价:若正在跑一个大项目,取消在**项目边界**才生效,join 会阻塞到下一个边界,
-/// 关窗时窗口可能短暂"无响应"(几秒)。这是有意权衡,可接受。
-/// 例外(detach_on_drop=true):plan 预览 / find 查询是**只读、不写盘**任务,卡在慢速/掉线网络盘的
-/// 阻塞读时若也 join,会让关窗挂死数十秒~分钟级。这类任务 Drop 时 detach(丢弃 JoinHandle、不 join):
-/// 线程随进程退出回收,只持有 cfg 克隆与 mpsc 发送端(通道已关时 send 静默失败),不写坏任何状态。(review-r3 round3)
 impl<T> Drop for BackgroundTask<T> {
     fn drop(&mut self) {
-        self.cancel
-            .store(true, std::sync::atomic::Ordering::Release);
-        if let Some(h) = self.handle.take() {
-            if !self.detach_on_drop {
-                let _ = h.join();
+        self.cancel.store(true, Ordering::Release);
+        // 写任务必须等工作线程完成取消清理后才能退出。
+        if !self.detach_on_drop {
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
             }
-            // detach_on_drop=true:不 join,h 在此 drop → 线程 detach,不阻塞关窗。
         }
     }
 }
@@ -158,6 +100,18 @@ mod tests {
     }
 
     #[test]
+    fn arc_task_delivers_result_only_once() {
+        let mut task = BackgroundTask::spawn_arc(Ok);
+        let Some(TaskOutcome::Done(flag)) = task.take_outcome() else {
+            panic!("缺少任务结果");
+        };
+        task.request_cancel();
+        assert!(flag.load(Ordering::Acquire));
+        assert!(task.is_finished());
+        assert!(task.take_outcome().is_none());
+    }
+
+    #[test]
     fn task_reports_failure() {
         let t = BackgroundTask::spawn(|_cancel| anyhow::bail!("炸了"));
         assert!(matches!(drain::<String>(t), TaskOutcome::Failed(e) if e.contains("炸了")));
@@ -172,8 +126,7 @@ mod tests {
 
     #[test]
     fn task_panic_maps_to_failed() {
-        // 契约(G-03):闭包 panic → 线程 result 槽为 None 且 join 返回 Err →
-        // take_outcome 兜底为 TaskOutcome::Failed,UI 不会卡在"运行中"。
+        // 工作线程崩溃时返回失败，UI 仍可结束任务。
         // 临时静默 panic hook,避免测试输出里出现吓人的 backtrace。
         let prev = std::panic::take_hook();
         std::panic::set_hook(Box::new(|_| {}));

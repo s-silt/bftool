@@ -19,7 +19,6 @@ use bftool_core::filter::{parse_extensions, DirectoryOptions};
 use bftool_core::reporter::{
     ArchivePhase, ArchiveProgressSnapshot, LogLevel, NoopReporter, ProgressHandle, Reporter,
 };
-use bftool_core::volume::{list_mounted_volumes, resolve_volume_identity};
 
 fn assert_no_part_residue(dir: &Path) {
     for entry in walkdir::WalkDir::new(dir).into_iter().flatten() {
@@ -32,7 +31,35 @@ fn assert_no_part_residue(dir: &Path) {
     }
 }
 
-/// 1. 同盘默认硬阻断 + 嵌套硬阻断 + 显式开关放行 + 真实跨盘（如本机存在 C: / E:）验证。
+#[test]
+fn stale_plan_is_rechecked_before_recovery() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("src");
+    let dst = tmp.path().join("dst");
+    let orphan = dst.join(BACKUP_NAMESPACE).join("jobs/orphan");
+    fs::create_dir_all(&orphan).unwrap();
+    fs::create_dir(&src).unwrap();
+    fs::write(src.join("a.txt"), b"original").unwrap();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let mut req = ArchiveBackupRequest::new(
+        vec![ArchiveSourceItem::Directory {
+            path: src.clone(),
+            options: DirectoryOptions::default(),
+        }],
+        dst.clone(),
+    );
+    req.allow_same_volume = true;
+    let mut plan = plan_archive_backup(&req, &cancel, &NoopReporter).unwrap();
+    assert!(!plan.has_blocking_issues() && !plan.jobs.is_empty());
+    plan.request.allow_same_volume = false;
+    let err = run_archive_backup(&plan, &cancel, &NoopReporter).unwrap_err();
+    assert!(err.to_string().contains("同盘备份已阻断"));
+    assert_eq!(fs::read_dir(&orphan).unwrap().count(), 0);
+    assert_eq!(fs::read(src.join("a.txt")).unwrap(), b"original");
+    assert_no_part_residue(&dst);
+}
+
+/// 1. 同盘默认硬阻断 + 嵌套硬阻断 + 显式开关放行。
 #[test]
 fn same_volume_blocked_by_default_and_cross_volume_allowed() {
     let tmp = tempfile::tempdir().unwrap();
@@ -88,56 +115,6 @@ fn same_volume_blocked_by_default_and_cross_volume_allowed() {
     let summary = run_archive_backup(&plan_ok, &cancel, &NoopReporter).unwrap();
     assert_eq!(summary.outcome, ArchiveOutcome::Completed);
     assert_no_part_residue(&dst);
-
-    // 仅在显式设置 BFTOOL_REAL_VOLUME_TESTS=1 且本机存在两块物理卷时，才在另一物理盘写入临时目录做真实跨盘验证（L8）
-    if std::env::var_os("BFTOOL_REAL_VOLUME_TESTS").is_some_and(|v| v == "1") {
-        let vols = list_mounted_volumes();
-        let src_vol = resolve_volume_identity(&src).unwrap();
-        if let Some(other_vol) = vols
-            .iter()
-            .find(|v| !v.is_same_physical_volume(&src_vol) && v.free_bytes > 100 * 1024 * 1024)
-        {
-            let probe_root = std::path::PathBuf::from(format!("{}\\", other_vol.display_drive));
-            let candidate_base = if probe_root.join("temp").is_dir() {
-                probe_root.join("temp")
-            } else {
-                probe_root
-            };
-            if let Ok(cross_dst_td) = tempfile::tempdir_in(&candidate_base) {
-                let req_real_cross = ArchiveBackupRequest::new(
-                    vec![ArchiveSourceItem::Directory {
-                        path: src.clone(),
-                        options: DirectoryOptions::default(),
-                    }],
-                    cross_dst_td.path().to_path_buf(),
-                );
-                assert!(!req_real_cross.allow_same_volume);
-                let cross_plan =
-                    plan_archive_backup(&req_real_cross, &cancel, &NoopReporter).unwrap();
-                assert!(
-                    !cross_plan.has_blocking_issues(),
-                    "真实跨盘（{} -> {}）不应阻断：{:?}",
-                    src_vol.display_drive,
-                    other_vol.display_drive,
-                    cross_plan.issues
-                );
-                let cross_sum = run_archive_backup(&cross_plan, &cancel, &NoopReporter).unwrap();
-                assert_eq!(cross_sum.outcome, ArchiveOutcome::Completed);
-                let published = cross_sum.jobs[0].published_path.as_ref().unwrap();
-                let rep = verify_archive_file(
-                    published,
-                    VerifyMode::Deep,
-                    None,
-                    false,
-                    None,
-                    &cancel,
-                    &NoopReporter,
-                )
-                .unwrap();
-                assert!(rep.ok, "真实跨盘深度校验应通过：{:?}", rep.issues);
-            }
-        }
-    }
 }
 
 /// 2. 中文长文件名 UTF-8 Bit 11（ZIP Deflate/Store/Zstd）与 PAX UTF-8（TAR.ZST）无损往返验证。

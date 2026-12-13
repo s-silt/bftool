@@ -11,9 +11,8 @@ use bftool_core::archive_backup::{
     list_archive_history, plan_archive_backup, restore_archive, run_archive_backup,
     verify_archive_file, verify_backup_target, ArchiveBackupBatchPlan, ArchiveBackupBatchSummary,
     ArchiveBackupRequest, ArchiveFormat, ArchiveHistoryRecord, ArchiveJobPlan, ArchiveJobSummary,
-    ArchiveOutcome, ArchiveVerifyReport, CompressionPreset, IssueCode, JobReceipt, JobState,
-    PackageLayout, PlanIssue, PlannedFileEntry, RestoreRequest, RestoreSummary, VerifyMode,
-    ZipCodec, PROTOCOL_ID,
+    ArchiveOutcome, ArchiveVerifyReport, IssueCode, JobReceipt, JobState, PlanIssue,
+    PlannedFileEntry, RestoreRequest, RestoreSummary, VerifyMode, PROTOCOL_ID,
 };
 use bftool_core::bandizip::{detect_bandizip, open_in_bandizip, BandizipInstall};
 use bftool_core::config::{Config, ConfigSource, LoadedConfig, SaveTarget};
@@ -76,7 +75,7 @@ impl Backend {
             Self::Demo => {
                 let sv = demo_volume_for_path(source);
                 let tv = demo_volume_for_path(target);
-                let same = sv.is_same_physical_volume(&tv);
+                let same = sv.same_logical_volume(&tv);
                 let blocked = same && !allow_same_volume;
                 Ok(CrossVolumeStatus {
                     reason: blocked.then(|| {
@@ -204,15 +203,7 @@ impl Backend {
 pub fn demo_config() -> Config {
     Config {
         default_target_dir: Some(PathBuf::from(r"E:\Backups")),
-        default_format: ArchiveFormat::Zip,
-        default_level: CompressionPreset::Balanced,
-        default_zip_codec: ZipCodec::Deflate,
-        default_layout: PackageLayout::MergedSingleArchive,
-        name_prefix: "backup".into(),
-        smart_store_bypass: true,
-        zstd_threads: 0,
-        bandizip_path: None,
-        external_bandizip_verify: false,
+        ..Config::default()
     }
 }
 
@@ -253,7 +244,7 @@ fn demo_plan(req: &ArchiveBackupRequest) -> ArchiveBackupBatchPlan {
     let mut issues = Vec::new();
     for src in &req.sources {
         let sv = demo_volume_for_path(src.path());
-        let same = sv.is_same_physical_volume(&target_vol);
+        let same = sv.same_logical_volume(&target_vol);
         let blocked = same && !req.allow_same_volume;
         if blocked {
             issues.push(PlanIssue {
@@ -315,6 +306,7 @@ fn demo_plan(req: &ArchiveBackupRequest) -> ArchiveBackupBatchPlan {
             total_files: 128,
             total_raw_bytes: 512 * 1024 * 1024,
             smart_store_files: 42,
+            source_root_ids: Vec::new(),
             source_volumes: vec![demo_volumes()[0].clone()],
             target_volume: target_vol.clone(),
         })
@@ -324,6 +316,7 @@ fn demo_plan(req: &ArchiveBackupRequest) -> ArchiveBackupBatchPlan {
     let total_raw_bytes = jobs.iter().map(|j| j.total_raw_bytes).sum();
     ArchiveBackupBatchPlan {
         request: req.clone(),
+        target_anchor_id: None,
         target_volume: Some(target_vol),
         source_checks: checks,
         jobs,

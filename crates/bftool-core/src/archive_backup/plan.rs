@@ -23,7 +23,7 @@ use crate::engine::cruft::{is_cruft_dir, is_cruft_file};
 use crate::engine::destination::{file_identity, SafeDir};
 use crate::filter::DirectoryOptions;
 use crate::reporter::{ArchivePhase, ArchiveProgressSnapshot, Reporter};
-use crate::volume::{check_cross_volume, resolve_volume_identity, VolumeIdentity};
+use crate::volume::{check_anchored, resolve_volume_from_safedir, target_anchor, VolumeIdentity};
 
 static JOB_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -240,21 +240,26 @@ fn scan_directory_recursive(
     Ok(())
 }
 
+struct Scanned {
+    entries: Vec<PlannedFileEntry>,
+    source_volumes: Vec<VolumeIdentity>,
+    source_root_ids: Vec<String>,
+}
+
 fn scan_sources_into_entries(
     sources: &[ArchiveSourceItem],
     format: ArchiveFormat,
     smart_store: bool,
     cancel: &AtomicBool,
     reporter: &dyn Reporter,
-) -> Result<(Vec<PlannedFileEntry>, Vec<VolumeIdentity>)> {
+) -> Result<Scanned> {
     let mut entries = Vec::new();
     let mut source_volumes = Vec::new();
+    let mut source_root_ids = Vec::new();
     let mut used_roots = HashSet::new();
 
     for (idx, item) in sources.iter().enumerate() {
         check_cancel(cancel)?;
-        let vol = resolve_volume_identity(item.path())?;
-        source_volumes.push(vol);
 
         match item {
             ArchiveSourceItem::File { path } => {
@@ -279,6 +284,8 @@ fn scan_sources_into_entries(
                     .and_then(|n| n.to_str())
                     .context("源文件名非有效 UTF-8")?;
                 let safe_parent = SafeDir::open(parent, false)?;
+                source_volumes.push(resolve_volume_from_safedir(&safe_parent)?);
+                source_root_ids.push(safe_parent.identity()?);
                 let file = safe_parent.read_source_shared(Path::new(file_name))?;
                 let meta = file.metadata()?;
                 let id = file_identity(&file)?;
@@ -323,6 +330,8 @@ fn scan_sources_into_entries(
                     .filter(|s| !s.is_empty())
                     .unwrap_or("root");
                 let safe_dir = SafeDir::open(path, false)?;
+                source_volumes.push(resolve_volume_from_safedir(&safe_dir)?);
+                source_root_ids.push(safe_dir.identity()?);
                 let root_name = allocate_root_name(dir_name, true, &mut used_roots);
                 validate_archive_entry_path(&root_name, false)?;
                 scan_directory_recursive(
@@ -341,7 +350,11 @@ fn scan_sources_into_entries(
             }
         }
     }
-    Ok((entries, source_volumes))
+    Ok(Scanned {
+        entries,
+        source_volumes,
+        source_root_ids,
+    })
 }
 
 /// 预览打包备份请求：
@@ -393,10 +406,15 @@ pub fn plan_archive_backup(
         });
     }
 
-    let target_volume = if req.target_dir.as_os_str().is_empty() {
+    let target = if req.target_dir.as_os_str().is_empty() {
         None
     } else {
-        match resolve_volume_identity(&req.target_dir) {
+        match target_anchor(&req.target_dir).and_then(|(path, suffix)| {
+            let dir = SafeDir::open(&path, false)?;
+            let volume = resolve_volume_from_safedir(&dir)?;
+            let id = dir.identity()?;
+            Ok((dir, suffix.as_os_str().is_empty(), volume, id))
+        }) {
             Ok(v) => Some(v),
             Err(err) => {
                 issues.push(PlanIssue {
@@ -410,10 +428,10 @@ pub fn plan_archive_backup(
     };
 
     // 校验每个源的跨盘保护与嵌套阻断
-    if target_volume.is_some() {
+    if let Some((dir, exists, _, _)) = &target {
         for item in &req.sources {
             check_cancel(cancel)?;
-            match check_cross_volume(item.path(), &req.target_dir, req.allow_same_volume) {
+            match check_anchored(item.path(), dir, *exists, req.allow_same_volume) {
                 Ok(status) => {
                     if status.blocked {
                         let code = if status.nested_overlap {
@@ -443,6 +461,11 @@ pub fn plan_archive_backup(
         }
     }
 
+    let (target_volume, target_anchor_id) = match target {
+        Some((_, _, volume, id)) => (Some(volume), Some(id)),
+        None => (None, None),
+    };
+
     // 若前置校验尚无不可扫描的严重路径缺失，构建任务计划（即使同盘阻断也尽力展示统计供用户知情）
     let mut jobs = Vec::new();
     let names = preview_archive_names(
@@ -453,141 +476,94 @@ pub fn plan_archive_backup(
         Some(&local_stamp),
     );
 
+    let mut total_est_manifest = 0u64;
     if let Some(ref tgt_vol) = target_volume {
-        if !req.sources.is_empty() {
-            match req.layout {
-                PackageLayout::MergedSingleArchive => {
-                    match scan_sources_into_entries(
-                        &req.sources,
-                        req.format,
-                        req.smart_store_bypass,
-                        cancel,
-                        reporter,
-                    ) {
-                        Ok((entries, src_vols)) => {
-                            let total_files = entries.len() as u64;
-                            let total_raw_bytes: u64 = entries.iter().map(|e| e.size).sum();
-                            let smart_store_files =
-                                entries.iter().filter(|e| e.smart_store_bypassed).count() as u64;
-                            let est_manifest = estimate_manifest_json_bytes(&entries);
-                            if total_files == 0 {
-                                issues.push(PlanIssue {
-                                    code: IssueCode::EmptySelection,
-                                    blocking: true,
-                                    message: "筛选后命中 0 个普通文件，无内容可打包".to_string(),
-                                });
-                            } else {
-                                if est_manifest > MAX_MANIFEST_JSON_BYTES {
-                                    issues.push(PlanIssue {
-                                        code: IssueCode::InvalidOptions,
-                                        blocking: true,
-                                        message: format!(
-                                            "单包预计清单体积（约 {} MiB，{} 个文件）超过 {} MiB 安全上限，请改用「每个源独立成包」或分批备份",
-                                            est_manifest / (1024 * 1024),
-                                            total_files,
-                                            MAX_MANIFEST_JSON_BYTES / (1024 * 1024),
-                                        ),
-                                    });
-                                }
-                                jobs.push(ArchiveJobPlan {
-                                    job_id: next_job_id(),
-                                    requested_archive_name: names[0].clone(),
-                                    format: req.format,
-                                    level: req.level,
-                                    zip_codec: req.zip_codec,
-                                    smart_store_bypass: req.smart_store_bypass,
-                                    zstd_threads: req.zstd_threads,
-                                    layout: req.layout,
-                                    sources: req.sources.clone(),
-                                    entries,
-                                    total_files,
-                                    total_raw_bytes,
-                                    smart_store_files,
-                                    source_volumes: src_vols,
-                                    target_volume: tgt_vol.clone(),
-                                });
-                            }
-                        }
-                        Err(err) => {
-                            issues.push(PlanIssue {
-                                code: IssueCode::SourceMissingOrBlocked,
-                                blocking: true,
-                                message: err.to_string(),
-                            });
-                        }
-                    }
+        // 合并时一次扫描全部源，分包时每组独立编号和消歧。空选择不生成任务。
+        let group_size = match req.layout {
+            PackageLayout::MergedSingleArchive => req.sources.len().max(1),
+            PackageLayout::PerSourceArchive => 1,
+        };
+        for (idx, sources) in req.sources.chunks(group_size).enumerate() {
+            let single_source = if req.layout == PackageLayout::PerSourceArchive {
+                check_cancel(cancel)?;
+                Some(sources[0].path().display())
+            } else {
+                None
+            };
+            let Scanned {
+                entries,
+                source_volumes,
+                source_root_ids,
+            } = match scan_sources_into_entries(
+                sources,
+                req.format,
+                req.smart_store_bypass,
+                cancel,
+                reporter,
+            ) {
+                Ok(scanned) => scanned,
+                Err(err) => {
+                    issues.push(PlanIssue {
+                        code: IssueCode::SourceMissingOrBlocked,
+                        blocking: true,
+                        message: err.to_string(),
+                    });
+                    continue;
                 }
-                PackageLayout::PerSourceArchive => {
-                    for (idx, item) in req.sources.iter().enumerate() {
-                        check_cancel(cancel)?;
-                        let single = std::slice::from_ref(item);
-                        match scan_sources_into_entries(
-                            single,
-                            req.format,
-                            req.smart_store_bypass,
-                            cancel,
-                            reporter,
-                        ) {
-                            Ok((entries, src_vols)) => {
-                                let total_files = entries.len() as u64;
-                                let total_raw_bytes: u64 = entries.iter().map(|e| e.size).sum();
-                                let smart_store_files =
-                                    entries.iter().filter(|e| e.smart_store_bypassed).count()
-                                        as u64;
-                                let est_manifest = estimate_manifest_json_bytes(&entries);
-                                if total_files == 0 {
-                                    issues.push(PlanIssue {
-                                        code: IssueCode::EmptySelection,
-                                        blocking: true,
-                                        message: format!(
-                                            "源 {} 筛选后命中 0 个普通文件",
-                                            item.path().display()
-                                        ),
-                                    });
-                                } else {
-                                    if est_manifest > MAX_MANIFEST_JSON_BYTES {
-                                        issues.push(PlanIssue {
-                                            code: IssueCode::InvalidOptions,
-                                            blocking: true,
-                                            message: format!(
-                                                "源 {} 预计清单体积（约 {} MiB，{} 个文件）超过 {} MiB 安全上限，请拆分目录分批备份",
-                                                item.path().display(),
-                                                est_manifest / (1024 * 1024),
-                                                total_files,
-                                                MAX_MANIFEST_JSON_BYTES / (1024 * 1024),
-                                            ),
-                                        });
-                                    }
-                                    jobs.push(ArchiveJobPlan {
-                                        job_id: next_job_id(),
-                                        requested_archive_name: names[idx].clone(),
-                                        format: req.format,
-                                        level: req.level,
-                                        zip_codec: req.zip_codec,
-                                        smart_store_bypass: req.smart_store_bypass,
-                                        zstd_threads: req.zstd_threads,
-                                        layout: req.layout,
-                                        sources: vec![item.clone()],
-                                        entries,
-                                        total_files,
-                                        total_raw_bytes,
-                                        smart_store_files,
-                                        source_volumes: src_vols,
-                                        target_volume: tgt_vol.clone(),
-                                    });
-                                }
-                            }
-                            Err(err) => {
-                                issues.push(PlanIssue {
-                                    code: IssueCode::SourceMissingOrBlocked,
-                                    blocking: true,
-                                    message: err.to_string(),
-                                });
-                            }
-                        }
-                    }
-                }
+            };
+            if entries.is_empty() {
+                issues.push(PlanIssue {
+                    code: IssueCode::EmptySelection,
+                    blocking: true,
+                    message: match single_source {
+                        Some(path) => format!("源 {path} 筛选后命中 0 个普通文件"),
+                        None => "筛选后命中 0 个普通文件，无内容可打包".into(),
+                    },
+                });
+                continue;
             }
+
+            let total_files = entries.len() as u64;
+            let total_raw_bytes = entries.iter().map(|e| e.size).sum();
+            let smart_store_files =
+                entries.iter().filter(|e| e.smart_store_bypassed).count() as u64;
+            let est_manifest = estimate_manifest_json_bytes(&entries);
+            total_est_manifest = total_est_manifest.saturating_add(est_manifest);
+            if est_manifest > MAX_MANIFEST_JSON_BYTES {
+                let estimated = est_manifest / (1024 * 1024);
+                let limit = MAX_MANIFEST_JSON_BYTES / (1024 * 1024);
+                issues.push(PlanIssue {
+                    code: IssueCode::InvalidOptions,
+                    blocking: true,
+                    message: match single_source {
+                        Some(path) => format!(
+                            "源 {path} 预计清单体积（约 {estimated} MiB，{total_files} 个文件）超过 {limit} MiB 安全上限，请拆分目录分批备份"
+                        ),
+                        None => format!(
+                            "单包预计清单体积（约 {estimated} MiB，{total_files} 个文件）超过 {limit} MiB 安全上限，请改用「每个源独立成包」或分批备份"
+                        ),
+                    },
+                });
+            }
+            // 超出清单预算时保留预览统计，阻断问题由执行器统一处理。
+            jobs.push(ArchiveJobPlan {
+                job_id: next_job_id(),
+                requested_archive_name: names[idx].clone(),
+                format: req.format,
+                level: req.level,
+                zip_codec: req.zip_codec,
+                smart_store_bypass: req.smart_store_bypass,
+                zstd_threads: req.zstd_threads,
+                layout: req.layout,
+                sources: sources.to_vec(),
+                entries,
+                total_files,
+                total_raw_bytes,
+                smart_store_files,
+                source_volumes,
+                source_root_ids,
+                target_volume: tgt_vol.clone(),
+            });
         }
     }
 
@@ -595,10 +571,6 @@ pub fn plan_archive_backup(
     let total_raw_bytes: u64 = jobs.iter().map(|j| j.total_raw_bytes).sum();
 
     // 目标盘空间余量预检（保守要求至少容纳原始大小 + max(8 MiB, 预计包内清单体积) 元数据余量）
-    let total_est_manifest: u64 = jobs
-        .iter()
-        .map(|j| estimate_manifest_json_bytes(&j.entries))
-        .fold(0u64, u64::saturating_add);
     if let Some(ref tgt_vol) = target_volume {
         if tgt_vol.total_bytes > 0 {
             let headroom = (8 * 1024 * 1024).max(total_est_manifest);
@@ -622,6 +594,7 @@ pub fn plan_archive_backup(
     Ok(ArchiveBackupBatchPlan {
         request: clean_req,
         target_volume,
+        target_anchor_id,
         source_checks,
         jobs,
         issues,

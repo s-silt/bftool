@@ -1,7 +1,7 @@
 # bftool v2 配置文件示例（纯 Rust 跨盘原子压缩备份）
 # 搜索顺序：--config 参数 → 当前目录\bftool.toml → 可执行文件目录\bftool.toml → %APPDATA%\bftool\config.toml
 
-# 可选：默认跨盘备份目标目录（必须与源盘处于不同物理分区，默认留空由界面或 --to 指定）
+# 可选：默认跨盘备份目标目录（应与所有源位于不同物理磁盘，默认留空由界面或 --to 指定）
 # default_target_dir = "E:\\Backups"
 
 # 默认压缩格式："zip"（推荐·Bandizip 双击秒开）或 "tar_zst"（多线程 Zstandard 高压缩归档）
