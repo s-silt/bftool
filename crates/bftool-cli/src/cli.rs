@@ -611,8 +611,22 @@ mod tests {
     #[test]
     fn readme_cli_examples_parse_without_error() {
         // M3 回归：确保 README 与 CLI 帮助中给出的全部命令示例均能严格解析
-        let examples: [&[&str]; 6] = [
+        let examples: &[&[&str]] = &[
             &["bftool", "status"],
+            &["bftool", "history", r"E:\Backups"],
+            &["bftool", "pack", r"C:\Work", "--to", r"E:\Backups"],
+            &[
+                "bftool",
+                "pack",
+                r"C:\Work",
+                "--to",
+                r"E:\Backups",
+                "--ext",
+                "jpg,png",
+                "--exclude-extensionless",
+                "--no-recursive",
+                "--dry-run",
+            ],
             &[
                 "bftool",
                 "pack",
@@ -655,7 +669,7 @@ mod tests {
                 r"D:\Restored",
             ],
         ];
-        for argv in examples {
+        for &argv in examples {
             Cli::try_parse_from(argv).unwrap_or_else(|e| {
                 panic!("README CLI 示例解析失败 {:?}: {e}", argv);
             });

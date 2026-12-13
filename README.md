@@ -1,78 +1,85 @@
-# bftool v2 — 纯 Rust 原生跨盘压缩原子备份工具
+# bftool
 
-`bftool` v2 采用 **Single-Stack Pure Rust** 架构（无 WebView2、无 Node.js、无外部动态链接库依赖），提供 Windows 原生单文件 GUI (`bftool-gui.exe`) 与 CLI (`bftool.exe`)，专注于「**源文件 100% 只读保留 + Bandizip 友好型压缩打包 + 强制跨盘原子备份**」。
+Windows x64 跨盘压缩备份工具。源文件只读，备份包在目标盘写入，校验通过后原子发布。同名文件自动编号，保留两份。
 
-详细协议与安全不变量见 [CORE_ARCHIVE_BACKUP_V2_SPEC.md](docs/CORE_ARCHIVE_BACKUP_V2_SPEC.md)。
+**v0.2.1** · [架构与归档协议 v2](docs/CORE_ARCHIVE_BACKUP_V2_SPEC.md) · [配置示例](bftool.toml.example) · [MIT](LICENSE) · [第三方声明](THIRD_PARTY_NOTICES.txt)
 
----
+## 第一次备份
 
-## 核心特性
+准备一块与源文件所在磁盘独立的目标盘。**换盘符或换分区不一定换了物理盘。**
 
-1. **纯 Rust 静态单文件架构**
-   - 统一收敛为单工作区三箱体：`crates/bftool-core`（核心引擎）、`crates/bftool-gui`（`eframe/egui` 原生桌面 GUI）、`crates/bftool-cli`（命令行工具），单一根 `Cargo.lock`。
-   - Windows x64 Release 启用 `+crt-static` 与静态 Zstandard，零 `zstd.dll` / `vcruntime140.dll` / `WebView2Loader.dll` 外部运行库依赖。
+### 桌面版
 
-2. **Bandizip 友好型压缩包与离线自证**
-   - **默认 `.zip`（Bandizip 双击秒开目录树）**：流式标准 ZIP，强制 UTF-8 文件名编码（GP Bit 11，彻底杜绝中文乱码）与 Zip64 扩展（突破 4 GiB / 65,535 条目限制）；默认 `Deflate`，可选 `Store` 或 `Zstd`。
-   - **Smart Store Bypass（智能免二次压缩）**：对 `.zip/.7z/.rar/.zst/.gz/.xz/.mp4/.mkv/.jpg/.png/.webp/.pdf` 等高熵已压缩后缀按条目自动直通 `Store` 写入，不浪费 CPU 且保持中央目录完整。
-   - **可选 `.tar.zst`**：PAX UTF-8 TAR + 多线程 Zstandard（`zstdmt`）+ 帧级 XXH64 校验，适合海量碎文件高压缩归档。
-   - **包内自包含清单 `.bftool-manifest.json`**：自动写入压缩包根目录，记录所有源文件的相对路径、原始字节数、修改时间与原始 SHA-256；用 Bandizip 打开压缩包即可查看，脱离备份软件亦可离线自证。
-   - **可选 Bandizip 联动（零强依赖）**：本机检测到 `Bandizip.exe` / `bz.exe` 时，GUI 额外展示「用 Bandizip 打开查看」快捷按钮与可选 `bz.exe t` 外部交叉验包；未安装时全部功能仍由纯 Rust 内核独立完成。
+打开 `bftool-gui.exe`，进入「打包备份」。
 
-3. **硬性安全红线**
-   - **源文件 100% 只读保留**：全程只读打开源文件，绝不移动或删除源文件；通过 `SafeDir` 句柄遍历拦截符号链接、NTFS Junction、祖先挂载点及云端占位重解析点（如未固定到本地的 OneDrive 按需文件，需先设为“始终保留在此设备上”），并在打包前后核对文件身份（`FILE_ID_INFO`）与大小/修改时间漂移。
-   - **强制跨盘物理隔离（Cross-Volume Guard）**：基于 Windows `VOLUME_NAME_GUID`（主）与卷序列号/盘符兜底校验源与目标盘，默认严禁同盘备份，且始终按句柄身份无条件拦截父子目录嵌套。跨盘目标请直接使用独立盘符路径（如 `D:\`、`E:\`）。
-   - **单遍流式双哈希 + 目标盘顺序写入 + 常数载荷内存**：不在源盘生成任何临时压缩包；采用固定分块流（`1 MiB` 读 / `2 MiB` 写缓冲，载荷内存 $O(1)$；清单与中央目录元数据随文件数 $O(N)$ 增长，单包清单安全上限 `512 MiB` 并在规划期提前预检）同步计算各源文件原始 SHA-256 与外层压缩包 SHA-256，顺序写入目标盘 `.bftool-backup/jobs/<job_id>/stage/<name>.part`。
-   - **安全取消零残留与强杀自愈**：全链路高频检查 `&AtomicBool` 取消标志（支持 GUI「安全取消」与 CLI `Ctrl+C`），取消时通过 `FileDispositionInfoEx` 句柄级 POSIX 删除立即销毁受管 `.part`；若进程被外部强杀或突发断电，孤儿 `.part` 将在下一次执行 `pack` / `history` / `verify` 时自动安全回收并落盘 `Interrupted` / 恢复 `Completed` 收据。
-   - **强制独立回读校验 + 句柄级 `no-replace` 原子发布**：`.part` 落盘 `sync_all()` 后先持久化 `staged.json` 崩溃恢复锚点，再通过独立只读句柄（`FILE_FLAG_NO_BUFFERING` 绕过页缓存）回读校验外层 SHA-256 及压缩包结构/清单完整性；通过后由持有句柄执行 `FileRenameInfo(ReplaceIfExists=0)` 原子发布（同名冲突自动按格式后缀执行 `KeepBoth` 编号），最后原子落盘 `Completed` 收据。
-   - **双重纯 Rust 校验与防 Zip Slip 安全还原**：支持 `Fast`（外层 SHA-256 + 中央目录/清单）与 `Deep`（纯 Rust 流式全量解压重算每个文件原始 SHA-256，不落盘）；`restore` 通过 `SafeDir` 严格拦截 `..` / 绝对路径 / 反斜杠 / ADS / Windows 保留设备名 / 符号链接 / 解压炸弹，并以 `KeepBoth` 原子落盘且逐文件二次回读复验 SHA-256。
+1. 点「添加文件夹」或「添加文件」。每个文件夹可单独设置递归和后缀筛选。
+2. 点「选择目标目录」→「扫描预览」，核对跨盘检查结果、文件数和包名。
+3. 点「开始打包备份」。完成后在「历史与还原」中校验或还原。
 
----
+用 `.\bftool-gui.exe --demo` 体验演示数据。默认目录、压缩选项和 Bandizip 路径可在「设置」中修改。
 
-## 桌面 GUI (`bftool-gui.exe`)
+### 命令行
 
-四大清爽主界面：
-- **【打包备份】**：源列表（每个文件夹独立配置“包含子文件夹”与后缀筛选）、目标目录跨盘状态指示、格式/档位/算法/打包方式与实时时间戳命名预览、实时进度与压缩率面板、安全取消与 Bandizip 快捷打开。
-- **【历史与还原】**：列出目标盘所有历史备份包、原始体积、包体大小与压缩比，一键快速校验 / 深度全量解压校验 / 安全还原到目录 / 用 Bandizip 打开。
-- **【完整性校验】**：支持对整个目标盘目录或单个离线压缩包执行 Fast / Deep 纯 Rust 校验及可选 `bz.exe t` 交叉验包。
-- **【设置】**：默认跨盘备份目录、默认压缩预设、Zstd 多线程数与可选 Bandizip 路径配置。
-
-支持纯内存演示模式（绝不触碰真实卷）：
+在程序目录打开 PowerShell。将下方路径换成自己的目录，先预览，再执行。
 
 ```powershell
-.\target\x86_64-pc-windows-msvc\release\bftool-gui.exe --demo
+.\bftool.exe status
+.\bftool.exe pack 'C:\Work' --to 'E:\Backups' --dry-run
+.\bftool.exe pack 'C:\Work' --to 'E:\Backups'
 ```
 
----
+`status` 显示卷、容量和配置信息。`--dry-run` 会检查本次备份计划，不写入目标目录。
 
-## 命令行 (`bftool.exe`)
+## 选择打包方式
+
+默认将所有源合并成一个 ZIP，使用 Deflate 均衡压缩。对 JPG、MP4、ZIP 等已压缩文件，默认直接存储。支持 UTF-8 文件名和 Zip64。
+
+| 需求 | 在 `pack` 后添加 |
+|---|---|
+| 每个源单独成包 | `--layout per-source` |
+| 多线程压缩为 TAR.ZST | `--format tar-zst` |
+| 文件夹只选 JPG 和 PNG | `--ext 'jpg,png' --exclude-extensionless` |
+| 只扫描文件夹第一层 | `--no-recursive` |
+| 设置包名前缀 | `--prefix work` |
+
+后缀筛选只作用于文件夹。仅指定 `--ext` 时仍会包含无扩展名文件。更多选项见 `.\bftool.exe pack --help`。
+
+## 校验与还原
 
 ```powershell
-# 查看本地可用物理卷、Bandizip 探测状态与当前配置
-bftool status
+.\bftool.exe history 'E:\Backups'
+.\bftool.exe verify 'E:\Backups' --deep
 
-# 跨盘打包备份（默认 .zip + Deflate + Smart Store）
-bftool pack C:\Work\ProjectA --to E:\Backups --prefix work --format zip --level balanced
-
-# 按每个源独立打包为 .tar.zst，仅预览不落盘
-bftool pack C:\DirA C:\DirB --to E:\Backups --format tar-zst --layout per-source --dry-run
-
-# 完整性校验（支持单个包离线自证或整个目标盘目录；--deep 执行流式全量解压重算 SHA-256）
-bftool verify E:\Backups --deep
-bftool verify E:\Backups\work_20261213_100000.zip --deep --bandizip-test
-
-# 安全解压还原（防 Zip Slip + KeepBoth + 落盘逐文件 SHA-256 复验）
-bftool unpack E:\Backups\work_20261213_100000.zip --to D:\Restored
-
-# 查看目标盘历史备份包列表
-bftool history E:\Backups
+# 将示例包名换成 history 列出的实际文件名
+$archive = 'E:\Backups\backup_20261213_100000.zip'
+.\bftool.exe verify $archive --deep
+.\bftool.exe unpack $archive --to 'D:\Restored'
 ```
 
----
+- **目录校验**按已完成的收据核对备份包。请保留目标目录下的 `.bftool-backup`。查看历史或校验目录时，程序可能恢复中断任务。
+- **单包校验**读取包内的 `.bftool-manifest.json`。CLI 直接指定包时不会自动关联外部收据。
+- **快速校验**计算整包 SHA-256 并检查结构与清单，有收据时比对摘要。加 `--deep` 会流式解压并逐文件重算 SHA-256，不写出解压文件。
+- **还原**先检查路径与条目，再逐文件写入并回读校验。同名文件自动编号。
 
-## 构建、测试与安全门禁
+Bandizip 可选。检测到 `bz.exe` 时，`pack` 和 `verify` 可加 `--bandizip-test` 做额外交叉校验。
 
-需要 Rust/Cargo（MSRV `1.89`）与 Windows MSVC 工具链（`x86_64-pc-windows-msvc`）。
+## 备份保护范围
+
+| 环节 | 处理方式 |
+|---|---|
+| 磁盘隔离 | 默认拒绝同卷、同盘分区和共享任一磁盘的跨区卷。网络共享、已识别的虚拟盘或身份不明时阻断 |
+| 源文件 | 拒绝源与目标嵌套，拦截符号链接和重解析点，读取前后复核文件状态 |
+| 发布 | 在目标盘写入 `.part`，刷盘后独立回读，核对整包摘要、结构与清单，再按持有的句柄无覆盖发布 |
+| 中断 | 取消时按句柄清理暂存文件。异常退出后，仅清理可核实归属的受管文件 |
+
+隔离判断限于 Windows 可见的磁盘拓扑。虚拟机宿主、隐藏阵列或同一设备的多个命名空间可能共享介质。重要备份请另行核对实际硬件。
+
+## 开发与测试
+
+`bftool-core` 实现规划、打包、校验和还原，`bftool-gui` 与 `bftool-cli` 共用该引擎。构建需要 Rust 1.89 或更高版本及 Windows x64 MSVC 工具链。
+
+<details>
+<summary>构建与检查命令</summary>
 
 ```powershell
 cargo fmt --all -- --check
@@ -83,9 +90,24 @@ cargo audit --file Cargo.lock
 python scripts/collect-third-party-notices.py
 ```
 
----
+</details>
 
-## 许可证
+<details>
+<summary>可选的 Windows 双盘实测</summary>
 
-- 项目代码：[MIT License](LICENSE)
-- 第三方依赖声明：[THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt)（由 `scripts/collect-third-party-notices.py` 根据单一根 `Cargo.lock` 校验生成）
+先核实系统临时目录与指定验收目录位于两块独立磁盘。下例须将路径改为已授权、已存在的绝对目录。测试会在系统临时目录创建源样本，在指定目录新建临时子目录并尝试清理。
+
+```powershell
+$env:BFTOOL_REAL_VOLUME_TESTS = '1'
+$env:BFTOOL_REAL_VOLUME_TARGET = 'E:\bftool-test'
+try {
+    cargo test --locked -p bftool-core --lib archive_backup::real_volume::real_volume_acceptance_when_requested -- --exact --nocapture
+    if ($LASTEXITCODE -ne 0) { throw '实盘验收未通过' }
+} finally {
+    Remove-Item Env:BFTOOL_REAL_VOLUME_TESTS, Env:BFTOOL_REAL_VOLUME_TARGET
+}
+```
+
+只在日志出现“实盘验收完成”且命令成功时记录结果。未启用时常规测试不执行实盘验收。启用后若目标无效、无法证明跨盘、写入或深度校验失败，测试报错。
+
+</details>

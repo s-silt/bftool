@@ -2,7 +2,7 @@
   "schema": 2,
   "scope": "Conservative single-lock pure-Rust Windows x64 Release dependency inventory (root Cargo.lock only, including statically linked build/runtime crates). Not a legal certification.",
   "lock_sha256": {
-    "Cargo.lock": "6ea7b32f01cc40670e8672bdd09dafa1b29ff41493eec7c95d22d1c98719cb40"
+    "Cargo.lock": "cef4712fd81aa6f4b2f1cf9d502863610501d6d36302bd262aad3cf68f04e988"
   },
   "notices_sha256": "295643ce46d8e488fa53f69d20854c8080552a219061f147b2b57cca2b3940eb",
   "components": [

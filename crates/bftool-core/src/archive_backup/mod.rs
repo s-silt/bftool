@@ -1,9 +1,15 @@
 //! `bftool-archive-backup-v2` 跨盘原子压缩备份子系统。
 
+use std::io;
+
+mod guard;
 pub mod pack_tar_zst;
 pub mod pack_zip;
+mod packing;
 pub mod path_safety;
 pub mod plan;
+#[cfg(test)]
+mod real_volume;
 pub mod restore;
 pub mod runner;
 pub mod smart_store;
@@ -27,6 +33,22 @@ pub const BACKUP_NAMESPACE: &str = ".bftool-backup";
 pub const PROTOCOL_ID: &str = "bftool-archive-backup-v2";
 pub const MANIFEST_SCHEMA: &str = "bftool-archive-manifest-v2";
 pub const IN_ARCHIVE_MANIFEST_NAME: &str = ".bftool-manifest.json";
+
+const KEEPBOTH_MAX_ATTEMPTS: usize = 10_000;
+
+fn is_already_exists_io(err: &io::Error) -> bool {
+    if err.kind() == io::ErrorKind::AlreadyExists {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        // ERROR_FILE_EXISTS (80) | ERROR_ALREADY_EXISTS (183)
+        if matches!(err.raw_os_error(), Some(80 | 183)) {
+            return true;
+        }
+    }
+    false
+}
 
 /// 包内 `.bftool-manifest.json` 统一体积上限（512 MiB，约可覆盖 85 万~120 万个文件条目）。
 pub const MAX_MANIFEST_JSON_BYTES: u64 = 512 * 1024 * 1024;

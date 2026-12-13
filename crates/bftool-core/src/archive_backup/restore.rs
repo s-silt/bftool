@@ -2,39 +2,25 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
-use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::path::{Path, PathBuf};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::Path;
 use std::sync::atomic::AtomicBool;
 
 use anyhow::{bail, Context, Result};
 use sha2::{Digest, Sha256};
 
+use super::{is_already_exists_io, KEEPBOTH_MAX_ATTEMPTS};
 use crate::archive_backup::pack_zip::inspect_zip_central_directory_raw;
 use crate::archive_backup::path_safety::{
     validate_archive_entry_path, zip_entry_is_link_or_special,
 };
 use crate::archive_backup::stream_io::{check_cancel, hash_file_stream, SOURCE_READ_BUF_BYTES};
 use crate::archive_backup::types::{
-    ArchiveFormat, InArchiveManifest, RestoreRequest, RestoreSummary,
+    ArchiveFormat, InArchiveManifest, ManifestFileEntry, RestoreRequest, RestoreSummary,
 };
 use crate::archive_backup::{IN_ARCHIVE_MANIFEST_NAME, MANIFEST_SCHEMA, MAX_MANIFEST_JSON_BYTES};
 use crate::engine::destination::{file_identity, SafeDir};
 use crate::reporter::{ArchivePhase, ArchiveProgressSnapshot, Reporter};
-
-const KEEPBOTH_MAX_ATTEMPTS: usize = 10_000;
-
-fn is_already_exists_io(err: &io::Error) -> bool {
-    if err.kind() == io::ErrorKind::AlreadyExists {
-        return true;
-    }
-    #[cfg(windows)]
-    {
-        if matches!(err.raw_os_error(), Some(80 | 183)) {
-            return true;
-        }
-    }
-    false
-}
 
 fn keepboth_leaf_candidate(leaf: &str, attempt: usize) -> String {
     if attempt == 0 {
@@ -161,9 +147,137 @@ fn verify_restored_on_disk(
     Ok(())
 }
 
+fn index_entries(manifest: &InArchiveManifest) -> HashMap<&str, &ManifestFileEntry> {
+    manifest
+        .files
+        .iter()
+        .map(|entry| (entry.archive_path.as_str(), entry))
+        .collect()
+}
+
+/// 两种格式都先完成各自的预审，再持有同一个还原根目录直至最后一次回读。
+struct RestoreSession<'a> {
+    root: SafeDir,
+    manifest: &'a InArchiveManifest,
+    cancel: &'a AtomicBool,
+    reporter: &'a dyn Reporter,
+    buf: Vec<u8>,
+    summary: RestoreSummary,
+}
+
+impl<'a> RestoreSession<'a> {
+    fn open(
+        req: &RestoreRequest,
+        manifest: &'a InArchiveManifest,
+        cancel: &'a AtomicBool,
+        reporter: &'a dyn Reporter,
+    ) -> Result<Self> {
+        let dest_dir = &req.destination_dir;
+        let restore_root = SafeDir::open(dest_dir, true)
+            .with_context(|| format!("安全打开还原目标目录失败：{}", dest_dir.display()))?;
+        if let Ok(dest_vol) = crate::volume::resolve_volume_from_safedir(&restore_root) {
+            if dest_vol.total_bytes > 0 && manifest.total_raw_bytes > dest_vol.free_bytes {
+                bail!(
+                    "安全拦截：还原清单声明总大小（{} 字节）超过目标盘 [{}] 可用空间（{} 字节）",
+                    manifest.total_raw_bytes,
+                    dest_vol.display_drive,
+                    dest_vol.free_bytes
+                );
+            }
+        }
+        Ok(Self {
+            root: restore_root,
+            manifest,
+            cancel,
+            reporter,
+            buf: vec![0; SOURCE_READ_BUF_BYTES],
+            summary: RestoreSummary {
+                archive_path: req.archive_path.clone(),
+                destination_dir: dest_dir.clone(),
+                files_restored: 0,
+                bytes_restored: 0,
+                keepboth_renamed: 0,
+                sha256_verified: 0,
+            },
+        })
+    }
+
+    fn restore_entry(
+        &mut self,
+        name: String,
+        reader: &mut dyn Read,
+        entries: &HashMap<&str, &ManifestFileEntry>,
+        format: ArchiveFormat,
+    ) -> Result<()> {
+        let (missing, invalid) = match format {
+            ArchiveFormat::Zip => ("内部错误：缺少清单项", "条目缺少合法文件名"),
+            ArchiveFormat::TarZst => ("TAR.ZST 包含清单未登记的条目", "条目缺少文件名"),
+        };
+        let rel = validate_archive_entry_path(&name, false)?;
+        let expected = entries.get(name.as_str()).context(missing)?;
+        let parent = rel.parent().unwrap_or_else(|| Path::new(""));
+        let leaf = rel.file_name().and_then(|n| n.to_str()).context(invalid)?;
+        let subdir;
+        let dir = if parent.as_os_str().is_empty() {
+            &self.root
+        } else {
+            subdir = self.root.ensure_dir(parent)?;
+            &subdir
+        };
+        let (published, id, written, renamed) = extract_stream_to_safedir(
+            dir,
+            leaf,
+            reader,
+            expected.size,
+            &expected.sha256,
+            &mut self.buf,
+            self.cancel,
+        )?;
+        verify_restored_on_disk(
+            &self.root,
+            &parent.join(published),
+            &id,
+            expected.size,
+            &expected.sha256,
+            self.cancel,
+        )?;
+
+        let s = &mut self.summary;
+        s.files_restored += 1;
+        s.bytes_restored = s.bytes_restored.saturating_add(written);
+        s.keepboth_renamed += u64::from(renamed);
+        s.sha256_verified += 1;
+        if s.files_restored.is_multiple_of(16) || s.files_restored == self.manifest.total_files {
+            self.reporter.on_archive_progress(&ArchiveProgressSnapshot {
+                phase: ArchivePhase::Restoring,
+                current_file: name,
+                files_done: s.files_restored,
+                files_total: self.manifest.total_files,
+                source_bytes_read: s.bytes_restored,
+                source_bytes_total: self.manifest.total_raw_bytes,
+                archive_bytes_written: s.bytes_restored,
+            });
+        }
+        Ok(())
+    }
+
+    fn finish(self) -> RestoreSummary {
+        let s = self.summary;
+        self.reporter.on_archive_progress(&ArchiveProgressSnapshot {
+            phase: ArchivePhase::Completed,
+            current_file: format!("还原并逐文件核对完成（{} 个文件）", s.files_restored),
+            files_done: s.files_restored,
+            files_total: s.files_restored,
+            source_bytes_read: s.bytes_restored,
+            source_bytes_total: s.bytes_restored,
+            archive_bytes_written: s.bytes_restored,
+        });
+        s
+    }
+}
+
 fn restore_zip(
-    archive_path: &Path,
-    dest_dir: &Path,
+    req: &RestoreRequest,
     mut file: std::fs::File,
     cancel: &AtomicBool,
     reporter: &dyn Reporter,
@@ -200,11 +314,7 @@ fn restore_zip(
         bail!("不支持的包内清单版本");
     }
 
-    let manifest_map: HashMap<&str, &crate::archive_backup::types::ManifestFileEntry> = manifest
-        .files
-        .iter()
-        .map(|e| (e.archive_path.as_str(), e))
-        .collect();
+    let manifest_map = index_entries(&manifest);
 
     // 3. 零写入前预审全部条目的路径安全性与条目身份（防部分写入后才发现恶意条目）
     let mut seen_user_entries = HashSet::with_capacity(manifest.files.len());
@@ -238,24 +348,7 @@ fn restore_zip(
     }
 
     // 4. 打开锚定目标还原目录（拦截目标或其祖先为 Junction / Symlink）并校验可用磁盘空间上限
-    let restore_root = SafeDir::open(dest_dir, true)
-        .with_context(|| format!("安全打开还原目标目录失败：{}", dest_dir.display()))?;
-    if let Ok(dest_vol) = crate::volume::resolve_volume_from_safedir(&restore_root) {
-        if dest_vol.total_bytes > 0 && manifest.total_raw_bytes > dest_vol.free_bytes {
-            bail!(
-                "安全拦截：还原清单声明总大小（{} 字节）超过目标盘 [{}] 可用空间（{} 字节）",
-                manifest.total_raw_bytes,
-                dest_vol.display_drive,
-                dest_vol.free_bytes
-            );
-        }
-    }
-
-    let mut read_buf = vec![0u8; SOURCE_READ_BUF_BYTES];
-    let mut files_restored = 0u64;
-    let mut bytes_restored = 0u64;
-    let mut keepboth_renamed = 0u64;
-    let mut sha256_verified = 0u64;
+    let mut session = RestoreSession::open(req, &manifest, cancel, reporter)?;
 
     for i in 0..archive.len() {
         check_cancel(cancel)?;
@@ -267,94 +360,13 @@ fn restore_zip(
         if raw_name == IN_ARCHIVE_MANIFEST_NAME || zf.is_dir() {
             continue;
         }
-        let rel_path = validate_archive_entry_path(&raw_name, false)?;
-        let expected = manifest_map
-            .get(raw_name.as_str())
-            .context("内部错误：缺少清单项")?;
-
-        let parent_rel = rel_path.parent().unwrap_or_else(|| Path::new(""));
-        let leaf_name = rel_path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .context("条目缺少合法文件名")?;
-
-        // 直接复用已持有的 restore_root（不按路径重开根，消除 TOCTOU 窗口）
-        let owned_sub;
-        let parent_safe: &SafeDir = if parent_rel.as_os_str().is_empty() {
-            &restore_root
-        } else {
-            owned_sub = restore_root.ensure_dir(parent_rel)?;
-            &owned_sub
-        };
-
-        let (published_leaf, published_id, written, renamed) = extract_stream_to_safedir(
-            parent_safe,
-            leaf_name,
-            &mut zf,
-            expected.size,
-            &expected.sha256,
-            &mut read_buf,
-            cancel,
-        )?;
-
-        let published_rel = if parent_rel.as_os_str().is_empty() {
-            PathBuf::from(&published_leaf)
-        } else {
-            parent_rel.join(&published_leaf)
-        };
-        // 还原后逐文件从磁盘独立回读复验 SHA-256
-        verify_restored_on_disk(
-            &restore_root,
-            &published_rel,
-            &published_id,
-            expected.size,
-            &expected.sha256,
-            cancel,
-        )?;
-
-        files_restored += 1;
-        bytes_restored = bytes_restored.saturating_add(written);
-        if renamed {
-            keepboth_renamed += 1;
-        }
-        sha256_verified += 1;
-
-        if files_restored.is_multiple_of(16) || files_restored == manifest.total_files {
-            reporter.on_archive_progress(&ArchiveProgressSnapshot {
-                phase: ArchivePhase::Restoring,
-                current_file: raw_name,
-                files_done: files_restored,
-                files_total: manifest.total_files,
-                source_bytes_read: bytes_restored,
-                source_bytes_total: manifest.total_raw_bytes,
-                archive_bytes_written: bytes_restored,
-            });
-        }
+        session.restore_entry(raw_name, &mut zf, &manifest_map, ArchiveFormat::Zip)?;
     }
-
-    reporter.on_archive_progress(&ArchiveProgressSnapshot {
-        phase: ArchivePhase::Completed,
-        current_file: format!("还原并逐文件核对完成（{files_restored} 个文件）"),
-        files_done: files_restored,
-        files_total: files_restored,
-        source_bytes_read: bytes_restored,
-        source_bytes_total: bytes_restored,
-        archive_bytes_written: bytes_restored,
-    });
-
-    Ok(RestoreSummary {
-        archive_path: archive_path.to_path_buf(),
-        destination_dir: dest_dir.to_path_buf(),
-        files_restored,
-        bytes_restored,
-        keepboth_renamed,
-        sha256_verified,
-    })
+    Ok(session.finish())
 }
 
 fn restore_tar_zst(
-    archive_path: &Path,
-    dest_dir: &Path,
+    req: &RestoreRequest,
     mut file: std::fs::File,
     cancel: &AtomicBool,
     reporter: &dyn Reporter,
@@ -417,33 +429,12 @@ fn restore_tar_zst(
     };
 
     // Pass 2：锚定 SafeDir 执行安全解压 + 磁盘空间上限检查 + KeepBoth 原子发布 + 落盘逐文件 SHA-256 复验
-    let restore_root = SafeDir::open(dest_dir, true)
-        .with_context(|| format!("安全打开还原目标目录失败：{}", dest_dir.display()))?;
-    if let Ok(dest_vol) = crate::volume::resolve_volume_from_safedir(&restore_root) {
-        if dest_vol.total_bytes > 0 && manifest.total_raw_bytes > dest_vol.free_bytes {
-            bail!(
-                "安全拦截：还原清单声明总大小（{} 字节）超过目标盘 [{}] 可用空间（{} 字节）",
-                manifest.total_raw_bytes,
-                dest_vol.display_drive,
-                dest_vol.free_bytes
-            );
-        }
-    }
-    let manifest_map: HashMap<&str, &crate::archive_backup::types::ManifestFileEntry> = manifest
-        .files
-        .iter()
-        .map(|e| (e.archive_path.as_str(), e))
-        .collect();
+    let mut session = RestoreSession::open(req, &manifest, cancel, reporter)?;
+    let manifest_map = index_entries(&manifest);
 
     file.seek(SeekFrom::Start(0))?;
     let decoder = zstd::stream::read::Decoder::new(&mut file)?;
     let mut tar = tar::Archive::new(decoder);
-
-    let mut read_buf = vec![0u8; SOURCE_READ_BUF_BYTES];
-    let mut files_restored = 0u64;
-    let mut bytes_restored = 0u64;
-    let mut keepboth_renamed = 0u64;
-    let mut sha256_verified = 0u64;
 
     for entry_res in tar.entries()? {
         check_cancel(cancel)?;
@@ -455,86 +446,9 @@ fn restore_tar_zst(
         if raw_path == IN_ARCHIVE_MANIFEST_NAME {
             continue;
         }
-        let rel_path = validate_archive_entry_path(&raw_path, false)?;
-        let expected = manifest_map
-            .get(raw_path.as_str())
-            .context("TAR.ZST 包含清单未登记的条目")?;
-
-        let parent_rel = rel_path.parent().unwrap_or_else(|| Path::new(""));
-        let leaf_name = rel_path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .context("条目缺少文件名")?;
-        let owned_sub;
-        let parent_safe: &SafeDir = if parent_rel.as_os_str().is_empty() {
-            &restore_root
-        } else {
-            owned_sub = restore_root.ensure_dir(parent_rel)?;
-            &owned_sub
-        };
-
-        let (published_leaf, published_id, written, renamed) = extract_stream_to_safedir(
-            parent_safe,
-            leaf_name,
-            &mut entry,
-            expected.size,
-            &expected.sha256,
-            &mut read_buf,
-            cancel,
-        )?;
-
-        let published_rel = if parent_rel.as_os_str().is_empty() {
-            PathBuf::from(&published_leaf)
-        } else {
-            parent_rel.join(&published_leaf)
-        };
-        verify_restored_on_disk(
-            &restore_root,
-            &published_rel,
-            &published_id,
-            expected.size,
-            &expected.sha256,
-            cancel,
-        )?;
-
-        files_restored += 1;
-        bytes_restored = bytes_restored.saturating_add(written);
-        if renamed {
-            keepboth_renamed += 1;
-        }
-        sha256_verified += 1;
-
-        if files_restored.is_multiple_of(16) || files_restored == manifest.total_files {
-            reporter.on_archive_progress(&ArchiveProgressSnapshot {
-                phase: ArchivePhase::Restoring,
-                current_file: raw_path,
-                files_done: files_restored,
-                files_total: manifest.total_files,
-                source_bytes_read: bytes_restored,
-                source_bytes_total: manifest.total_raw_bytes,
-                archive_bytes_written: bytes_restored,
-            });
-        }
+        session.restore_entry(raw_path, &mut entry, &manifest_map, ArchiveFormat::TarZst)?;
     }
-
-    reporter.on_archive_progress(&ArchiveProgressSnapshot {
-        phase: ArchivePhase::Completed,
-        current_file: format!("还原并逐文件核对完成（{files_restored} 个文件）"),
-        files_done: files_restored,
-        files_total: files_restored,
-        source_bytes_read: bytes_restored,
-        source_bytes_total: bytes_restored,
-        archive_bytes_written: bytes_restored,
-    });
-
-    Ok(RestoreSummary {
-        archive_path: archive_path.to_path_buf(),
-        destination_dir: dest_dir.to_path_buf(),
-        files_restored,
-        bytes_restored,
-        keepboth_renamed,
-        sha256_verified,
-    })
+    Ok(session.finish())
 }
 
 /// 纯 Rust 安全解压还原 `.zip` / `.tar.zst` 到指定目录。
@@ -556,19 +470,7 @@ pub fn restore_archive(
     let file = safe_parent.read_regular(Path::new(file_name))?;
 
     match format {
-        ArchiveFormat::Zip => restore_zip(
-            &req.archive_path,
-            &req.destination_dir,
-            file,
-            cancel,
-            reporter,
-        ),
-        ArchiveFormat::TarZst => restore_tar_zst(
-            &req.archive_path,
-            &req.destination_dir,
-            file,
-            cancel,
-            reporter,
-        ),
+        ArchiveFormat::Zip => restore_zip(req, file, cancel, reporter),
+        ArchiveFormat::TarZst => restore_tar_zst(req, file, cancel, reporter),
     }
 }

@@ -1,10 +1,8 @@
-//! `bftool-archive-backup-v2` 原子执行器：
-//! 实时跨盘复验 → `.part` 持权流式打包 → `sync_all` → 强制独立无缓冲回读校验 →
-//! `staged.json` 崩溃恢复锚点 → Windows `FileRenameInfo(ReplaceIfExists=0)` + 格式感知 `KeepBoth`
-//! 原子发布 → `manifest.json` + `receipt.json` 落盘；任何异常/取消立即 `FileDispositionInfoEx` 零残留销毁。
+//! 执行单包备份。复验磁盘、流式写入暂存包并刷盘，再独立回读校验。
+//! 记录恢复锚点后，按持有句柄无覆盖发布，最后写入清单和完成收据。
+//! 发布前失败或取消时只清理本次持有的暂存对象。
 
 use std::ffi::OsStr;
-use std::io;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -12,37 +10,21 @@ use std::sync::Arc;
 use anyhow::{bail, Context, Result};
 use chrono::Utc;
 
+use super::guard::CheckedTarget;
+use super::{is_already_exists_io, KEEPBOTH_MAX_ATTEMPTS};
 use crate::archive_backup::pack_tar_zst::pack_tar_zst_job;
 use crate::archive_backup::pack_zip::pack_zip_job;
 use crate::archive_backup::stream_io::{check_cancel, hash_file_stream, is_cancelled_error};
 use crate::archive_backup::types::{
-    ArchiveBackupBatchPlan, ArchiveBackupBatchSummary, ArchiveFormat, ArchiveJobPlan,
-    ArchiveJobSummary, ArchiveOutcome, JobReceipt, JobRecord, JobState, StagedAnchor, VerifyMode,
+    ArchiveBackupBatchPlan, ArchiveBackupBatchSummary, ArchiveBackupRequest, ArchiveFormat,
+    ArchiveJobPlan, ArchiveJobSummary, ArchiveOutcome, JobReceipt, JobRecord, JobState,
+    StagedAnchor, VerifyMode,
 };
-use crate::archive_backup::verify::{
-    verify_tar_zst_structure_and_manifest, verify_zip_structure_and_manifest,
-};
+use crate::archive_backup::verify::verify_structure;
 use crate::archive_backup::{BACKUP_NAMESPACE, PROTOCOL_ID};
 use crate::bandizip::{detect_bandizip, verify_with_bandizip_cli};
 use crate::engine::destination::{file_identity, SafeDir};
 use crate::reporter::{ArchivePhase, ArchiveProgressSnapshot, Reporter};
-use crate::volume::check_cross_volume;
-
-const KEEPBOTH_MAX_ATTEMPTS: usize = 10_000;
-
-fn is_already_exists_io(err: &io::Error) -> bool {
-    if err.kind() == io::ErrorKind::AlreadyExists {
-        return true;
-    }
-    #[cfg(windows)]
-    {
-        // ERROR_FILE_EXISTS (80) | ERROR_ALREADY_EXISTS (183)
-        if matches!(err.raw_os_error(), Some(80 | 183)) {
-            return true;
-        }
-    }
-    false
-}
 
 #[cfg(test)]
 type StageFaultHook = Box<dyn FnOnce(&Path, &str) -> Result<()>>;
@@ -60,31 +42,16 @@ pub(crate) fn set_post_sync_fault_hook(hook: StageFaultHook) {
 
 fn execute_single_job(
     plan: &ArchiveJobPlan,
-    target_dir_path: &Path,
-    allow_same_volume: bool,
-    run_bandizip_test: bool,
-    bandizip_cfg: Option<&Path>,
+    target: &CheckedTarget,
+    request: &ArchiveBackupRequest,
     cancel: &Arc<AtomicBool>,
     reporter: &dyn Reporter,
 ) -> Result<ArchiveJobSummary> {
     check_cancel(cancel)?;
 
-    // 1. 执行期再次校验实时跨盘保护与父子目录嵌套（零写入前硬阻断）
-    for src in &plan.sources {
-        let status = check_cross_volume(src.path(), target_dir_path, allow_same_volume)?;
-        if status.blocked {
-            bail!(
-                "{}",
-                status
-                    .reason
-                    .unwrap_or_else(|| "执行期跨盘安全策略阻断".to_string())
-            );
-        }
-    }
-
-    // 2. 打开锚定目标目录并创建包级元数据目录 `.bftool-backup/jobs/<job_id>/stage`
-    let target_safe = SafeDir::open(target_dir_path, true)
-        .with_context(|| format!("安全打开目标备份目录失败：{}", target_dir_path.display()))?;
+    target.validate_job(plan, true, request.allow_same_volume, cancel)?;
+    check_cancel(cancel)?;
+    let target_safe = &target.dir;
     let ns_dir = target_safe.ensure_dir(Path::new(BACKUP_NAMESPACE))?;
     let jobs_dir = ns_dir.ensure_dir(Path::new("jobs"))?;
     let job_dir = jobs_dir.create_new_dir(Path::new(&plan.job_id))?;
@@ -209,24 +176,15 @@ fn execute_single_job(
         {
             let (mut struct_file, _) =
                 stage_dir.open_stage_readback(&part_name, &stage_file_identity, false)?;
-            let outcome = match plan.format {
-                ArchiveFormat::Zip => verify_zip_structure_and_manifest(
-                    &mut struct_file,
-                    VerifyMode::Fast,
-                    Some(&pack_res.manifest_json_bytes),
-                    Some(&pack_res.manifest_sha256),
-                    cancel,
-                    reporter,
-                )?,
-                ArchiveFormat::TarZst => verify_tar_zst_structure_and_manifest(
-                    &mut struct_file,
-                    VerifyMode::Fast,
-                    Some(&pack_res.manifest_json_bytes),
-                    Some(&pack_res.manifest_sha256),
-                    cancel,
-                    reporter,
-                )?,
-            };
+            let outcome = verify_structure(
+                plan.format,
+                &mut struct_file,
+                VerifyMode::Fast,
+                Some(&pack_res.manifest_json_bytes),
+                Some(&pack_res.manifest_sha256),
+                cancel,
+                reporter,
+            )?;
             if !outcome.issues.is_empty() {
                 let first = &outcome.issues[0];
                 bail!(
@@ -276,14 +234,12 @@ fn execute_single_job(
         let mut published_name = None;
         for attempt in 0..=KEEPBOTH_MAX_ATTEMPTS {
             check_cancel(cancel)?;
+            target.check_binding()?;
             let candidate = plan
                 .format
                 .keepboth_candidate(&plan.requested_archive_name, attempt);
-            match stage_dir.publish_owned_stage_to(
-                &stage_file,
-                &target_safe,
-                OsStr::new(&candidate),
-            ) {
+            match stage_dir.publish_owned_stage_to(&stage_file, target_safe, OsStr::new(&candidate))
+            {
                 Ok(()) => {
                     published = true;
                     published_name = Some(candidate);
@@ -309,7 +265,10 @@ fn execute_single_job(
         ))
     })();
 
-    // 4. 任何发布前失败或取消 -> 立即通过持有的句柄执行 FileDispositionInfoEx 销毁 .part，确保零残留
+    // Windows 的目录句柄不共享 DELETE。清理空 stage 之前先释放它。
+    drop(stage_dir);
+
+    // 4. 发布前失败或取消时按持有句柄清理暂存对象，清理失败一并报错
     if let Err(err) = stage_exec {
         if !published {
             let cleanup_res = SafeDir::discard_owned_stage_file(&stage_file);
@@ -382,11 +341,13 @@ fn execute_single_job(
     ) = stage_exec?;
     drop(stage_file);
 
-    let published_path = target_dir_path.join(&published_name);
+    let published_path = target.visible.join(&published_name);
 
     // 5. 可选调用本机 Bandizip `bz.exe t` 追加外部交叉验包
-    let bandizip_test = if run_bandizip_test {
-        if let Some(bz) = detect_bandizip(bandizip_cfg).filter(|b| b.can_cli_test()) {
+    let bandizip_test = if request.run_bandizip_test {
+        if let Some(bz) =
+            detect_bandizip(request.bandizip_path.as_deref()).filter(|b| b.can_cli_test())
+        {
             match verify_with_bandizip_cli(&bz, &published_path, cancel) {
                 Ok(out) => Some(out),
                 Err(err) => {
@@ -478,12 +439,20 @@ pub fn run_archive_backup(
         bail!("计划中没有可执行任务");
     }
 
-    // 启动新打包前尽力回收同目标盘上次被强杀/断电遗留的孤儿 `.part`（不干扰持有排他锁的活跃任务）
-    if plan.request.target_dir.is_dir() {
-        if let Ok(target_safe) = SafeDir::open(&plan.request.target_dir, false) {
-            let _ = crate::archive_backup::verify::recover_interrupted_jobs(&target_safe, cancel);
+    // 预检和恢复共享目录句柄。批次中任一源失效均不得先写入目标。
+    let target = match CheckedTarget::prepare(plan, cancel) {
+        Err(err) if is_cancelled_error(&err) => {
+            return Ok(ArchiveBackupBatchSummary {
+                outcome: ArchiveOutcome::Cancelled,
+                jobs: Vec::new(),
+                total_files: 0,
+                total_raw_bytes: 0,
+                total_archive_bytes: 0,
+            })
         }
-    }
+        result => result?,
+    };
+    let _ = crate::archive_backup::verify::recover_interrupted_jobs(&target.dir, cancel);
 
     let mut summaries = Vec::with_capacity(plan.jobs.len());
     let mut overall = ArchiveOutcome::Completed;
@@ -496,15 +465,7 @@ pub fn run_archive_backup(
             overall = ArchiveOutcome::Cancelled;
             break;
         }
-        match execute_single_job(
-            job,
-            &plan.request.target_dir,
-            plan.request.allow_same_volume,
-            plan.request.run_bandizip_test,
-            plan.request.bandizip_path.as_deref(),
-            cancel,
-            reporter,
-        ) {
+        match execute_single_job(job, &target, &plan.request, cancel, reporter) {
             Ok(summary) => {
                 match summary.outcome {
                     ArchiveOutcome::Completed => {
@@ -523,6 +484,10 @@ pub fn run_archive_backup(
                     }
                 }
                 summaries.push(summary);
+            }
+            Err(err) if is_cancelled_error(&err) => {
+                overall = ArchiveOutcome::Cancelled;
+                break;
             }
             Err(err) => {
                 // 单包任务或首个任务即失败（尚无已发布包）：直接返回错误链；

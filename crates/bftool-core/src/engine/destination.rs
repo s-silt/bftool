@@ -25,6 +25,17 @@ use sha2::{Digest, Sha256};
 
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
+fn next_temp_name(prefix: &OsStr, suffix: &str) -> Result<OsString> {
+    let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+    let sequence = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+    let mut name = prefix.to_os_string();
+    name.push(format!(
+        ".{}.{stamp}.{sequence}{suffix}",
+        std::process::id()
+    ));
+    Ok(name)
+}
+
 pub(crate) struct SafeDir {
     path: PathBuf,
     handle: platform::Directory,
@@ -245,16 +256,7 @@ impl SafeDir {
 
     fn create_temp(&self, target: &OsStr, suffix: &str) -> Result<(OsString, File)> {
         for _ in 0..32 {
-            let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
-            let sequence = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
-            let mut name = target.to_os_string();
-            name.push(format!(
-                ".{}.{}.{}{}",
-                std::process::id(),
-                stamp,
-                sequence,
-                suffix
-            ));
+            let name = next_temp_name(target, suffix)?;
             match platform::create_file(&self.handle, &self.path.join(&name), &name) {
                 Ok(file) => return Ok((name, file)),
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
@@ -266,16 +268,7 @@ impl SafeDir {
 
     fn create_owned_temp(&self, target: &OsStr, suffix: &str) -> Result<File> {
         for _ in 0..32 {
-            let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
-            let sequence = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
-            let mut name = target.to_os_string();
-            name.push(format!(
-                ".{}.{}.{}{}",
-                std::process::id(),
-                stamp,
-                sequence,
-                suffix
-            ));
+            let name = next_temp_name(target, suffix)?;
             match platform::create_owned_file(&self.handle, &self.path.join(&name), &name) {
                 Ok(file) => return Ok(file),
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
@@ -305,15 +298,7 @@ impl SafeDir {
         platform::require_owned_mutations()?;
         self.require_current_binding()?;
         for _ in 0..32 {
-            let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
-            let sequence = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
-            let mut name = prefix.to_os_string();
-            name.push(format!(
-                ".{}.{}.{}.part",
-                std::process::id(),
-                stamp,
-                sequence
-            ));
+            let name = next_temp_name(prefix, ".part")?;
             match platform::create_owned_stage_file(&self.handle, &self.path.join(&name), &name) {
                 Ok(file) => return Ok((name, file)),
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
@@ -676,13 +661,21 @@ impl SafeDir {
         Ok(())
     }
 
-    pub(crate) fn remove_regular(&self, relative: &Path) -> Result<()> {
-        self.require_current_binding()?;
-        let (parent, name) = self.parent_and_name(relative, false)?;
-        platform::require_regular(&parent.handle, &parent.path.join(&name), &name)?;
-        platform::unlink_file(&parent.handle, &parent.path.join(&name), &name)?;
-        platform::sync_dir(&parent.handle)?;
-        Ok(())
+    /// Recovery never creates missing locks. Verify and discard the same exclusively held object.
+    pub(crate) fn open_recovery_file(&self, relative: &Path, for_discard: bool) -> Result<File> {
+        #[cfg(windows)]
+        {
+            self.require_current_binding()?;
+            let (parent, name) = self.parent_and_name(relative, false)?;
+            let file = platform::open_recovery_file(&parent.path.join(name), for_discard)?;
+            parent.require_current_binding()?;
+            Ok(file)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (relative, for_discard);
+            bail!("当前平台不支持按持有句柄安全清理暂存文件")
+        }
     }
 
     /// Move an ordinary source file or directory to an unoccupied archive name.
@@ -1259,6 +1252,16 @@ mod platform {
             .create_new(true)
             .share_mode(FILE_SHARE_READ)
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_SEQUENTIAL_SCAN)
+            .open(path)?;
+        ordinary(&file, false)?;
+        Ok(file)
+    }
+    pub(super) fn open_recovery_file(path: &Path, for_discard: bool) -> io::Result<File> {
+        const GENERIC_READ: u32 = 0x8000_0000;
+        let file = std::fs::OpenOptions::new()
+            .access_mode(GENERIC_READ | if for_discard { DELETE } else { 0 })
+            .share_mode(0)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
             .open(path)?;
         ordinary(&file, false)?;
         Ok(file)

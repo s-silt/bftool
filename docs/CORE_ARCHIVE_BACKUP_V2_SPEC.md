@@ -27,27 +27,30 @@
 
 ## 2. 跨盘保护协议（Cross-Volume Guard）
 
-### 2.1 物理卷身份解析（`VolumeIdentity`）
-在 Windows 上，对每个源路径与目标目录（若目标叶子目录尚未创建，则向上回溯至最近已存在的祖先目录），通过 `SafeDir::open(ancestor, false)` 持有非重解析点目录句柄，调用 Win32 内核接口提取不可伪造的物理卷身份：
-- `GetFileInformationByHandle(handle)` → `dwVolumeSerialNumber: u32`
-- `GetFinalPathNameByHandleW(handle, ..., VOLUME_NAME_GUID)` → 规范化内核卷根标识（如 `\\?\Volume{461704e3-5301-4edf-b2b9-95540d925fb4}\` 或网络共享 `\\?\UNC\server\share\`）
-- `GetFinalPathNameByHandleW(handle, ..., VOLUME_NAME_DOS)` → 真实解析后的 DOS 盘符（如 `C:`、`E:`），即使路径通过 `subst` 虚拟盘符或 NTFS 挂载点访问，也能还原到真实底层物理卷。
-- `GetDiskFreeSpaceExW` → 目标卷剩余可用字节与总字节数。
+### 2.1 逻辑卷定位与物理盘识别
+
+- 源必须存在，且类型与选择项一致。只允许尚未创建的目标目录回溯到最近已存在的祖先。访问被拒绝时停止回溯。
+- 通过 `SafeDir::open(path, false)` 持有普通目录句柄，用 `GetFinalPathNameByHandleW(VOLUME_NAME_GUID)` 定位本地卷。DOS 盘符用于展示，卷序列号辅助检测变化，均不能独立证明跨盘。
+- 从卷 GUID 路径去掉尾部反斜杠，以零访问权限查询 [磁盘区段](https://learn.microsoft.com/en-us/windows/win32/api/winioctl/ns-winioctl-volume_disk_extents)。收到 `ERROR_MORE_DATA` 后按计数扩容一次，最多 1024 段。区段截断、无效或计数异常时拒绝放行。
+- 对无交集的两组磁盘编号，分别查询 [设备描述符](https://learn.microsoft.com/en-us/windows/win32/api/winioctl/ns-winioctl-storage_device_descriptor)。先读 8 字节头，再在同一设备句柄上读取最多 1 MiB 的完整描述符。长度、版本、原始属性长度或字符串偏移异常时拒绝。允许 ATA、USB、SAS、SATA、SD、MMC、NVMe、SCM 和 UFS。其余类型保守阻断，可能拒绝部分独立设备。
+- `GetDiskFreeSpaceExW` 仅用于容量预检。
 
 ### 2.2 同盘阻断与嵌套阻断规则
-1. **同物理卷判定（经 `agy/opus5.5` Stage 1 & Stage 4 复核加固）**：
-   - 以内核返回的规范化 `VOLUME_NAME_GUID`（或 UNC 共享根）作为**唯一主判据**；
-   - 当无法获取 `VOLUME_NAME_GUID`（例如无 Mount Manager GUID 的 RAM disk / 虚拟盘）时，非 UNC 本地 DOS 路径严禁原样作为 `canonical_id` 返回（置空），fail-closed 降级至非零 `dwVolumeSerialNumber` 与规范化盘符兜底比对；
+1. **Windows 物理盘隔离**：
+   - 同一 GUID 直接判同卷。不同 GUID 通过 IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS 读取完整区段，任一 DiskNumber 重合即共享磁盘，即使偏移不同。
+   - 仅在两组非空、无交集且所有设备均报告支持的本地总线时判为跨盘。UNC、缺失 GUID、区段异常、查询失败或无法确认隔离的虚拟及聚合设备默认阻断，序列号和盘符不能放行。测试开关仅豁免已判同卷或共享磁盘的情形。
+   - 计划预览、执行前整批检查（先于孤儿恢复）及逐任务写入前实时查询。磁盘号不持久化。判据限于 Windows 可见拓扑，无法证明隐藏的宿主介质独立。
    - 注：`SafeDir` 对路径祖先链路启用了 `FILE_FLAG_OPEN_REPARSE_POINT` 严格重解析点拦截，因此 NTFS 文件夹挂载点（`C:\mnt\d`）以及 OneDrive 未下载云端占位文件均会被安全拦截；跨盘目标请使用标准盘符挂载路径（如 `D:\`、`E:\`）。
 2. **文件/目录对象身份标识**：
    - 优先通过 Win32 `GetFileInformationByHandleEx(FileIdInfo)` 获取 128 位对象身份（兼容 ReFS 与 NTFS），在 FAT32/exFAT/旧网络共享不支持时自动回退至 `GetFileInformationByHandle` 64 位索引。
 3. **默认强阻断（`allow_same_volume = false`）**：
-   - 在预览阶段（`plan_archive_backup`）：若任一所选源与目标目录处于同一物理卷，记录阻断级问题 `IssueCode::SameVolumeBlocked`，GUI 醒目红色提示并禁用执行按钮。
-   - 在执行阶段（`run_archive_backup`）：在创建 `.bftool-backup` 目录或任何 `.part` 暂存文件**之前**，基于实时打开的 `SafeDir` 句柄再次复验 `VolumeIdentity`，同盘时立即失败退出（零磁盘写入）。
+   - 在预览阶段（`plan_archive_backup`）：若任一所选源与目标目录同卷或共享底层磁盘，记录阻断级问题 `IssueCode::SameVolumeBlocked`，GUI 醒目红色提示并禁用执行按钮。
+   - 预览记录目标现存目录身份和各源根目录身份。执行前检查整批源、目标卷绑定和所有已选文件的身份、大小与修改时间。只读元数据预检通过后才可创建目标或执行恢复。旧计划缺少这些身份时需重新预览，包内清单与收据协议保持 v2。
+   - 执行器固定目标的卷 GUID 全路径并持有目录句柄，核对可见路径仍指向同一对象。缺失目录从已验证祖先逐级独占创建。恢复、各任务写入及原子发布沿用已核验目录，发布重试时再次检查绑定。预检不冻结源，打包仍须独立验证文件身份和读取前后元数据。
 4. **测试专用显式开关（`allow_same_volume = true`）**：
    - 仅限内部配置 / 自动化单盘合成测试显式开启，GUI 默认界面永远关闭。
 5. **祖先/子孙嵌套永禁（无条件句柄身份逐级比对）**：
-   - 无论 `allow_same_volume` 真假，也无论卷标识是否判为同盘，均无条件通过逐级向上打开祖先目录句柄并比对 `FileIdentity`（免疫 8.3 短名、大小写与 `subst` 绕过），若目标目录与任意源路径互为同一对象或父子嵌套关系，一律硬阻断。
+   - 无论 `allow_same_volume` 真假，也无论卷标识是否判为同盘，均无条件通过逐级向上打开祖先目录句柄并比对 `FileIdentity`（免疫 8.3 短名、大小写与 `subst` 绕过），若目标目录与任意源路径互为同一对象或父子嵌套关系，一律硬阻断。祖先链从句柄的最终路径起算，超过 256 层或身份异常时拒绝，不能用部分结果放行。
 
 ---
 
@@ -149,7 +152,9 @@
    - 对当前持续持有的 `stage_file` 调用 `SetFileInformationByHandle(..., FileRenameInfo { ReplaceIfExists: 0 })` 原子发布到 `target_dir`。仅在内核返回 `AlreadyExists` 时递增序号重试（上限 10,000 次），其余错误直接中止失败，绝不覆盖目标盘已有文件。
    - 发布成功后记录 `published_archive_name` 与 `published_file_identity`，再释放 `stage_file`，并经 `SafeDir::write_metadata_new` 原子写入 `manifest.json` 与 `receipt.json`（`state = "Completed"`），清理空的 `stage/` 目录。
 4. **崩溃恢复（断电/强杀孤儿修复）与并发取消零残留清理**：
-   - **掉电孤儿恢复**：历史扫描或恢复例程遇到存在 `staged.json` 但缺失 `receipt.json` 的任务目录时，先持有该任务目录的排他锁（`lock_exclusive`），按 `staged.json` 记录的 `stage_file_identity` 在 `target_dir` 中检索已发布的普通压缩包：若找到且字节数一致则补写 `Completed (recovered = true)` 收据；若未找到，仅安全清理 `stage/` 下符合命名格式的受管 `.part` / `.bftool-meta-tmp` 并补写 `Interrupted` 收据。
+   - **掉电孤儿恢复**仅处理缺失收据的合法任务。备份启动、历史扫描和整目录校验均可触发恢复。历史与校验入口若无法固定原目录，则跳过恢复写入。
+   - 校验已有 `job.json` 与 `staged.json`（每份不超过 1 MiB）的协议、任务、格式、命名及计数，排他打开已有 `job.lock`。缺失、损坏、锁被占用、收据不可读或归属不明时保留现场。禁止按后缀批量删除。
+   - 核对文件身份、大小、外层 SHA-256、包内清单哈希和任务信息。已发布的有效包可补写 `Completed`。对核验通过的未发布暂存包，先原子写入 `Interrupted` 收据，再通过同一持权句柄尽力清理。收据写入失败时保留文件，后续可重试。写收据后若断电或清理失败，仍可能留下暂存文件。缺失恢复锚点时不作猜测性清理。
    - **并发取消与故障清理**：写入循环、压缩回调、回读校验与发布前均高频检查 `cancel: &AtomicBool`（`Ordering::Acquire`）。在 `published == false` 的任意取消或错误路径：先销毁包装器与 `readback_file`，再对持有的 `stage_file` 优先调用 `SetFileInformationByHandle(..., FileDispositionInfoEx { FILE_DISPOSITION_DELETE | FILE_DISPOSITION_POSIX_SEMANTICS })`（不支持时回退至 `FileDispositionInfo`）并 `drop(stage_file)`，由 Windows 内核按对象句柄立即解除目录项并销毁暂存文件，确保**零 `.part` 残留**且绝不误删未知同名文件。
 
 ---
