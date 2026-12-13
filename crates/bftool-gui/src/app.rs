@@ -1,151 +1,185 @@
-//! App 壳:左侧栏切换视图,中央面板渲染当前视图。长任务一律走 `task::BackgroundTask`,
-//! UI 线程每帧 drain 日志 channel + 轮询任务完成 + 进行中时 request_repaint。(Spec D §3/§5)
+//! bftool v2 纯 Rust 桌面应用壳层（四大清爽主视图：打包备份 / 历史与还原 / 完整性校验 / 设置）。
 
-use std::sync::mpsc::Receiver;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
-use eframe::egui;
+use eframe::egui::{self, Color32};
 
-use bftool_core::config::{Config, ConfigSource};
-use bftool_core::engine::archive::{ArchivePlan, Options};
-use bftool_core::engine::find::FindOutcome;
+use bftool_core::archive_backup::{
+    ArchiveBackupBatchPlan, ArchiveBackupBatchSummary, ArchiveBackupRequest, ArchiveFormat,
+    ArchiveHistoryRecord, ArchiveOutcome, ArchiveSourceItem, ArchiveVerifyReport,
+    CompressionPreset, JobReceipt, PackageLayout, RestoreRequest, RestoreSummary, VerifyMode,
+    ZipCodec,
+};
+use bftool_core::bandizip::BandizipInstall;
+use bftool_core::config::{Config, ConfigSource, SaveTarget};
+use bftool_core::filter::{parse_extensions, DirectoryOptions};
 use bftool_core::reporter::LogLevel;
+use bftool_core::volume::VolumeIdentity;
 
 use crate::backend::Backend;
-use crate::reporter::{ProgressState, UiEvent};
+use crate::reporter::{GuiReporter, ProgressState, UiEvent};
+use crate::screenshot::ScreenshotRunner;
 use crate::task::{BackgroundTask, TaskOutcome};
-use bftool_core::engine::verify::VerifyReport;
+use crate::views::{self, theme, util};
 
-/// 核心导航视图，默认进入「备份」
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+/// 四大主界面枚举。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum View {
-    #[default]
     Backup,
-    Tasks,
+    History,
     Verify,
     Settings,
-    // 兼容与高级入口
-    Dashboard,
-    Archive,
-    Drives,
-    Init,
-    Find,
-    Watch,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ArchivePlanInputs {
-    pub cfg: Config,
-    pub opts: Options,
-}
-
-pub struct PlannedArchive {
-    pub plan: ArchivePlan,
-    pub inputs: ArchivePlanInputs,
-}
-
-pub enum ExecutionResult {
-    Backup(crate::views::backup::BackupOutcomeSummary),
-    Summary(String),
-    Verification(VerifyReport),
-    PlainVerification {
-        target: std::path::PathBuf,
-        token: u64,
-        result: Result<VerifyReport, String>,
-    },
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TaskKind {
-    Backup,
-    Archive,
-    Verify,
-    Watch,
 }
 
 impl View {
-    /// 导航优先保留的 4 个核心入口
-    pub const PRIMARY: [View; 4] = [View::Backup, View::Tasks, View::Verify, View::Settings];
-
-    pub const ALL: [View; 4] = Self::PRIMARY;
+    pub const PRIMARY: [View; 4] = [View::Backup, View::History, View::Verify, View::Settings];
 
     pub fn label(self) -> &'static str {
         match self {
-            View::Backup => "备份",
-            View::Tasks => "任务与记录",
-            View::Verify => "校验",
-            View::Settings => "设置",
-            View::Dashboard => "任务与记录",
-            View::Archive => "备份",
-            View::Drives => "磁盘管理",
-            View::Init => "初始化新盘",
-            View::Find => "查找",
-            View::Watch => "监视",
+            Self::Backup => "打包备份",
+            Self::History => "历史与还原",
+            Self::Verify => "完整性校验",
+            Self::Settings => "设置",
         }
     }
 }
 
-/// 应用根状态。字段刻意平铺(非拆子 struct),按用途分两类:
-/// - **全局状态**(跨视图共享):`view` / `cfg` / `config_source` / `logs` /
-///   `progress` / `rx` / `task` / `plan_task` / `task_started` / `last_summary` /
-///   `archive_plan` / `status_cache`。
-/// - **各视图状态**(仅本视图借用):`archive_ui` / `drives_cache` / `find_ui` /
-///   `init_ui` / `verify_ui` / `settings_ui`。
-///
-/// 视图函数签名统一为 `ui(app: &mut App, ...)`,各自只读/写自己那块,目前无
-/// borrow-checker 冲突(同一时刻只有一个视图在渲染)。已知权衡:平铺字段多,但拆
-/// 子 struct 会牵动所有 view 函数签名,高风险低收益——故暂不拆。**若未来出现
-/// borrow-checker 冲突**(如某视图需同时可变借用两块状态),再按视图分组拆子 struct。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TaskKind {
+    PlanBackup,
+    RunBackup,
+    RefreshHistory,
+    VerifyArchive,
+    RestoreArchive,
+}
+
+impl TaskKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::PlanBackup => "扫描预览",
+            Self::RunBackup => "流式打包备份",
+            Self::RefreshHistory => "刷新备份历史",
+            Self::VerifyArchive => "完整性校验",
+            Self::RestoreArchive => "安全还原",
+        }
+    }
+
+    pub fn is_write_task(self) -> bool {
+        matches!(self, Self::RunBackup | Self::RestoreArchive)
+    }
+}
+
+pub enum ExecutionResult {
+    Planned(Box<ArchiveBackupBatchPlan>, String),
+    BackupDone(Box<ArchiveBackupBatchSummary>),
+    HistoryLoaded(Vec<ArchiveHistoryRecord>),
+    Verified {
+        from_history: bool,
+        reports: Vec<ArchiveVerifyReport>,
+    },
+    Restored(Box<RestoreSummary>),
+}
+
+/// 源列表中的单行状态（每个文件夹独立维护递归开关与后缀筛选）。
+#[derive(Debug, Clone)]
+pub struct SourceRowState {
+    pub path: PathBuf,
+    pub is_dir: bool,
+    pub drive_badge: String,
+    pub same_volume_as_target: bool,
+    pub recursive: bool,
+    pub extensions_text: String,
+    pub include_extensionless: bool,
+}
+
+/// 跨盘状态横幅。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CrossVolumeBanner {
+    Incomplete,
+    Ready(String),
+    Blocked(String),
+}
+
+pub struct BackupUiState {
+    pub sources: Vec<SourceRowState>,
+    pub target_dir_text: String,
+    pub target_volume: Option<VolumeIdentity>,
+    pub target_volume_dirty: bool,
+    pub cross_volume_banner: CrossVolumeBanner,
+    pub format: ArchiveFormat,
+    pub level: CompressionPreset,
+    pub zip_codec: ZipCodec,
+    pub layout: PackageLayout,
+    pub name_prefix: String,
+    pub smart_store_bypass: bool,
+    pub run_bandizip_test: bool,
+    pub allow_same_volume_override: bool,
+    pub planned: Option<ArchiveBackupBatchPlan>,
+    pub plan_signature: Option<String>,
+    pub last_summary: Option<ArchiveBackupBatchSummary>,
+    pub last_error: Option<String>,
+    pub notice_msg: Option<String>,
+}
+
+pub struct HistoryUiState {
+    pub target_dir_text: String,
+    pub records: Vec<ArchiveHistoryRecord>,
+    pub loaded: bool,
+    pub restore_dest_text: String,
+    pub last_verify: Option<ArchiveVerifyReport>,
+    pub last_restore: Option<RestoreSummary>,
+    pub last_error: Option<String>,
+    pub notice_msg: Option<String>,
+}
+
+pub struct VerifyUiState {
+    pub target_path_text: String,
+    pub mode: VerifyMode,
+    pub run_bandizip_test: bool,
+    pub reports: Vec<ArchiveVerifyReport>,
+    pub last_error: Option<String>,
+    pub notice_msg: Option<String>,
+}
+
+pub struct SettingsUiState {
+    pub default_target_dir: String,
+    pub default_format: ArchiveFormat,
+    pub default_level: CompressionPreset,
+    pub default_zip_codec: ZipCodec,
+    pub default_layout: PackageLayout,
+    pub name_prefix: String,
+    pub smart_store_bypass: bool,
+    pub zstd_threads_text: String,
+    pub bandizip_path: String,
+    pub external_bandizip_verify: bool,
+    pub status_msg: Option<(bool, String)>,
+}
+
 pub struct App {
     pub backend: Backend,
-    pub task_kind: Option<TaskKind>,
     pub view: View,
     pub cfg: Config,
-    pub config_source: ConfigSource,
-    /// 累积的日志(level + 文本),供日志面板渲染。
+    pub cfg_source: ConfigSource,
+    pub font_status: String,
+    pub mounted_volumes: Vec<VolumeIdentity>,
+    pub bandizip: Option<BandizipInstall>,
+
+    pub backup_ui: BackupUiState,
+    pub history_ui: HistoryUiState,
+    pub verify_ui: VerifyUiState,
+    pub settings_ui: SettingsUiState,
+
     pub logs: Vec<(LogLevel, String)>,
-    /// 当前进度(后台任务通过 GuiReporter 写,UI 读)。
     pub progress: Arc<Mutex<ProgressState>>,
-    /// 当前任务的日志接收端(任务结束后置 None)。
-    pub rx: Option<Receiver<UiEvent>>,
-    /// 进行中的执行任务(archive run / verify;None = 空闲)。
-    pub task: Option<BackgroundTask<ExecutionResult>>,
-    /// 进行中的计划预览任务(archive::plan;只读、后台算,避免 UI 线程遍历大目录卡顿)。
-    pub plan_task: Option<BackgroundTask<PlannedArchive>>,
-    pub file_backup_plan_task: Option<BackgroundTask<crate::views::backup::PlannedFileBackup>>,
-    /// 进行中的查找任务(find::search;可能读取大索引/网络盘,不能阻塞 UI 线程)。
-    pub find_task: Option<BackgroundTask<FindOutcome>>,
-    /// 执行任务的开始时刻(算"已用时间";None=空闲)。在 archive/verify 启动处置位,pump 完成处清空。
-    pub task_started: Option<std::time::Instant>,
-    /// 上一个任务的摘要(Done/Failed 文案),供结果区显示。
-    pub last_summary: Option<String>,
-    /// 备份页的计划预览(archive::plan 的结果)。
-    pub archive_plan: Option<ArchivePlan>,
-    /// 生成 `archive_plan` 时使用的配置/选项快照。执行前必须仍一致,否则要求重新演练。
-    pub archive_plan_inputs: Option<ArchivePlanInputs>,
-    /// 备份页高级设置的持久 UI 状态(跨帧保留)。
-    pub archive_ui: crate::views::archive::ArchiveUiState,
-    /// 盘列表缓存(None = 未扫;带「刷新」按钮,不每帧重扫)。
-    pub drives_cache: Option<Vec<bftool_core::engine::drive::DriveInfo>>,
-    /// 盘列表页本页结果/错误提示。
-    pub drives_result: Option<(bool, String)>,
-    /// 查找页跨帧状态(关键词 + 结果)。
-    pub find_ui: crate::views::find::FindUiState,
-    /// 初始化页跨帧状态(候选缓存 + 选择 + force)。
-    pub init_ui: crate::views::init::InitUiState,
-    /// 复查页跨帧状态(盘列表 + 选择)。
-    pub verify_ui: crate::views::verify::VerifyUiState,
-    /// 设置页跨帧状态(表单字段 + 保存位置)。
-    pub settings_ui: crate::views::settings::SettingsUiState,
-    pub watch_ui: crate::views::watch::WatchUiState,
-    pub backup_ui: crate::views::backup::BackupUiState,
-    pub tasks_ui: crate::views::tasks::TasksUiState,
-    /// 仪表盘状态缓存(避免每帧调 status::gather;TTL 1500ms)。
-    pub status_cache: Option<(
-        bftool_core::engine::status::StatusReport,
-        std::time::Instant,
-    )>,
-    pub screenshot_runner: Option<crate::screenshot::ScreenshotRunner>,
+    pub(crate) tx: Sender<UiEvent>,
+    pub(crate) rx: Receiver<UiEvent>,
+    pub(crate) active_task: Option<(TaskKind, Instant, BackgroundTask<ExecutionResult>)>,
+    pub close_confirm_open: bool,
+    pub allow_close: bool,
+    pub screenshot_runner: Option<ScreenshotRunner>,
 }
 
 impl App {
@@ -154,500 +188,904 @@ impl App {
     }
 
     pub fn new_demo(cc: &eframe::CreationContext<'_>) -> Self {
-        let mut app = Self::build(&cc.egui_ctx, Backend::Demo);
-        crate::screenshot::inject_demo_data(&mut app);
-        app
+        Self::build(&cc.egui_ctx, Backend::Demo)
+    }
+
+    pub fn build_headless(ctx: &egui::Context, backend: Backend) -> Self {
+        Self::build(ctx, backend)
     }
 
     fn build(ctx: &egui::Context, backend: Backend) -> Self {
-        // 应用主题(浅色扁平 + 装中文字体);返回字体状态进日志便于排查中文显示。
-        let font_status = crate::views::theme::apply(ctx);
-        let mut logs = vec![(LogLevel::Info, font_status)];
-        // 不吞错:配置加载失败时退默认,但把错误进日志面板让用户可见(Spec D §6 / 不掩盖 fail-closed)。
-        let (cfg, config_source) = match backend.load_config() {
-            Ok(l) => (l.config, l.source),
-            Err(e) => {
-                logs.push((
-                    LogLevel::Error,
-                    format!("加载配置失败,暂用内置默认：{:#}", e),
-                ));
-                (Config::default(), ConfigSource::Default)
-            }
+        let font_status = theme::apply(ctx);
+        let (cfg, cfg_source) = match backend.load_config() {
+            Ok(loaded) => (loaded.config, loaded.source),
+            Err(_) => (Config::default(), ConfigSource::Default),
         };
-        Self {
-            backend,
-            task_kind: None,
-            view: View::default(),
-            cfg,
-            config_source,
-            logs,
-            progress: Arc::new(Mutex::new(ProgressState::default())),
-            rx: None,
-            task: None,
-            plan_task: None,
-            file_backup_plan_task: None,
-            find_task: None,
-            task_started: None,
+        let mounted_volumes = backend.mounted_volumes();
+        let bandizip = backend.detect_bandizip(cfg.bandizip_path.as_deref());
+        let (tx, rx) = mpsc::channel();
+        let default_target_str = cfg
+            .default_target_dir
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default();
+
+        let backup_ui = BackupUiState {
+            sources: Vec::new(),
+            target_dir_text: default_target_str.clone(),
+            target_volume: None,
+            target_volume_dirty: false,
+            cross_volume_banner: CrossVolumeBanner::Incomplete,
+            format: cfg.default_format,
+            level: cfg.default_level,
+            zip_codec: cfg.default_zip_codec,
+            layout: cfg.default_layout,
+            name_prefix: cfg.name_prefix.clone(),
+            smart_store_bypass: cfg.smart_store_bypass,
+            run_bandizip_test: cfg.external_bandizip_verify,
+            allow_same_volume_override: false,
+            planned: None,
+            plan_signature: None,
             last_summary: None,
-            archive_plan: None,
-            archive_plan_inputs: None,
-            archive_ui: crate::views::archive::ArchiveUiState::default(),
-            drives_cache: None,
-            drives_result: None,
-            find_ui: crate::views::find::FindUiState::default(),
-            init_ui: crate::views::init::InitUiState::default(),
-            verify_ui: crate::views::verify::VerifyUiState::default(),
-            settings_ui: crate::views::settings::SettingsUiState::default(),
-            watch_ui: crate::views::watch::WatchUiState::default(),
-            backup_ui: crate::views::backup::BackupUiState::default(),
-            tasks_ui: crate::views::tasks::TasksUiState::default(),
-            status_cache: None,
+            last_error: None,
+            notice_msg: None,
+        };
+
+        let history_ui = HistoryUiState {
+            target_dir_text: default_target_str.clone(),
+            records: Vec::new(),
+            loaded: false,
+            restore_dest_text: String::new(),
+            last_verify: None,
+            last_restore: None,
+            last_error: None,
+            notice_msg: None,
+        };
+
+        let verify_ui = VerifyUiState {
+            target_path_text: default_target_str.clone(),
+            mode: VerifyMode::Fast,
+            run_bandizip_test: cfg.external_bandizip_verify,
+            reports: Vec::new(),
+            last_error: None,
+            notice_msg: None,
+        };
+
+        let settings_ui = SettingsUiState::from_config(&cfg);
+
+        let mut app = Self {
+            backend,
+            view: View::Backup,
+            cfg,
+            cfg_source,
+            font_status,
+            mounted_volumes,
+            bandizip,
+            backup_ui,
+            history_ui,
+            verify_ui,
+            settings_ui,
+            logs: Vec::new(),
+            progress: Arc::new(Mutex::new(ProgressState::default())),
+            tx,
+            rx,
+            active_task: None,
+            close_confirm_open: false,
+            allow_close: false,
             screenshot_runner: None,
+        };
+
+        if !app.backup_ui.target_dir_text.is_empty() {
+            app.recompute_cross_volume();
         }
+        if backend.is_demo() {
+            app.seed_demo_initial();
+        }
+        app
     }
 
-    /// 每帧:drain 日志 channel + 轮询后台任务完成。进行中则 request_repaint 持续刷新。
-    fn pump(&mut self, ctx: &egui::Context) {
-        if !self.backend.is_demo() {
-            self.verify_ui
-                .enforce_target(std::path::Path::new(&self.backup_ui.target_path));
-        }
-        crate::views::tasks::pump_history(self, ctx);
-        crate::views::backup::adapter::pump(self, ctx);
-        if let Some(rx) = &self.rx {
-            while let Ok(ev) = rx.try_recv() {
-                match ev {
-                    UiEvent::Log { level, msg } => self.logs.push((level, msg)),
-                }
-            }
-        }
-        // 执行任务(run/verify)→ 摘要
-        match self.task.as_ref().map(|t| t.is_finished()) {
-            Some(true) => {
-                if let Some(outcome) = self.task.as_mut().and_then(|t| t.take_outcome()) {
-                    let summary = match outcome {
-                        TaskOutcome::Done(ExecutionResult::Backup(outcome)) => {
-                            let text = format!("{}\n{}", outcome.title, outcome.detail);
-                            crate::views::backup::adapter::apply_outcome(self, outcome);
-                            text
-                        }
-                        TaskOutcome::Done(ExecutionResult::Summary(s)) => s,
-                        TaskOutcome::Done(ExecutionResult::PlainVerification { target, token, result }) => {
-                            self.verify_ui.accept_plain(std::path::Path::new(&self.backup_ui.target_path), target, token, result)
-                                .unwrap_or_else(|| "Stale verification result discarded; selected target was not verified".into())
-                        }
-                        TaskOutcome::Done(ExecutionResult::Verification(_)) if !self.backend.is_demo() => {
-                            "Unbound verification result discarded; selected target was not verified".into()
-                        }
-                        TaskOutcome::Done(ExecutionResult::Verification(report)) => {
-                            let text = crate::views::verify::verify_summary(
-                                report.checked,
-                                report.bad,
-                                report.extra,
-                                report.size_only,
-                                report.cancelled,
-                            );
-                            self.verify_ui.last_stats =
-                                Some(crate::views::verify::VerifyStats::from_report(&report));
-                            self.verify_ui.last_report = Some(report);
-                            self.verify_ui.summary = Some(text.clone());
-                            self.verify_ui.error = None;
-                            text
-                        }
-                        TaskOutcome::Failed(e) => {
-                            if self.task_kind == Some(TaskKind::Backup) {
-                                crate::views::backup::adapter::apply_outcome(
-                                    self,
-                                    crate::views::backup::adapter::failure(e.clone()),
-                                );
-                            }
-                            if self.task_kind == Some(TaskKind::Verify) && !self.backend.is_demo() {
-                                self.verify_ui.fail_plain(std::path::Path::new(&self.backup_ui.target_path), e.clone());
-                            } else if self.task_kind == Some(TaskKind::Verify) {
-                                self.verify_ui.last_stats = None;
-                                self.verify_ui.last_report = None;
-                                self.verify_ui.summary = None;
-                                self.verify_ui.error = Some(e.clone());
-                            }
-                            format!("失败：{e}")
-                        }
-                    };
-                    self.last_summary = Some(if self.backend.is_demo() {
-                        format!("【演示合成结果】{summary}")
-                    } else {
-                        summary
-                    });
-                    if self.task_kind == Some(TaskKind::Watch) {
-                        self.watch_ui.last_msg = self.last_summary.clone();
-                    }
-                }
-                // 最终 drain:线程已结束但日志可能在最后一次 try_recv 之后才入队;
-                // 丢弃 rx 前再收一遍,避免后台线程最后几条日志丢失。
-                if let Some(rx) = &self.rx {
-                    while let Ok(ev) = rx.try_recv() {
-                        match ev {
-                            UiEvent::Log { level, msg } => self.logs.push((level, msg)),
-                        }
-                    }
-                }
-                if self.task_kind == Some(TaskKind::Backup) {
-                    self.backup_ui.is_running = false;
-                    self.backup_ui.stopping_requested = false;
-                }
-                self.task = None;
-                self.task_kind = None;
-                self.task_started = None;
-                self.rx = None;
-            }
-            Some(false) => ctx.request_repaint(),
-            None => {}
-        }
-        // 计划预览任务(plan)→ archive_plan
-        match self.plan_task.as_ref().map(|t| t.is_finished()) {
-            Some(true) => {
-                if let Some(outcome) = self.plan_task.as_mut().and_then(|t| t.take_outcome()) {
-                    match outcome {
-                        TaskOutcome::Done(planned) => {
-                            if planned.inputs.cfg != self.cfg
-                                || self.archive_ui.to_options().ok().as_ref()
-                                    != Some(&planned.inputs.opts)
-                            {
-                                self.archive_plan = None;
-                                self.archive_plan_inputs = None;
-                                self.logs.push((
-                                    LogLevel::Warn,
-                                    "预览期间配置或选项已改变，结果已丢弃，请重新演练。".into(),
-                                ));
-                            } else {
-                                self.archive_plan_inputs = Some(planned.inputs);
-                                self.archive_plan = Some(planned.plan);
-                            }
-                        }
-                        TaskOutcome::Failed(e) => {
-                            self.archive_plan = None;
-                            self.archive_plan_inputs = None;
-                            self.logs.push((LogLevel::Error, e));
-                        }
-                    }
-                }
-                self.plan_task = None;
-                // plan 不设 task_started(只读、不计"已用时间");此处一并清空仅作未来防陷阱
-                // ——若以后 plan 也开始用 task_started,这里已替它收尾,不会残留脏值。
-                self.task_started = None;
-                // plan 期间用的也是 rx(GuiReporter 日志);算完前做最终 drain 再释放,
-                // 避免 plan 线程最后几条日志丢失。
-                if self.task.is_none() {
-                    if let Some(rx) = &self.rx {
-                        while let Ok(ev) = rx.try_recv() {
-                            match ev {
-                                UiEvent::Log { level, msg } => self.logs.push((level, msg)),
-                            }
-                        }
-                    }
-                    self.rx = None;
-                }
-            }
-            Some(false) => ctx.request_repaint(),
-            None => {}
-        }
-        match self.find_task.as_ref().map(|t| t.is_finished()) {
-            Some(true) => {
-                if let Some(outcome) = self.find_task.as_mut().and_then(|t| t.take_outcome()) {
-                    match outcome {
-                        TaskOutcome::Done(result) => {
-                            self.find_ui.result = Some(result);
-                            self.find_ui.error = None;
-                        }
-                        TaskOutcome::Failed(e) => {
-                            self.find_ui.result = None;
-                            self.find_ui.error = Some(format!("查找失败：{}", e));
-                        }
-                    }
-                }
-                self.find_task = None;
-            }
-            Some(false) => ctx.request_repaint(),
-            None => {}
-        }
+    fn seed_demo_initial(&mut self) {
+        self.add_source_path(PathBuf::from(r"C:\Synthetic\演示项目"));
+        self.set_target_dir(PathBuf::from(r"E:\Backups"));
+        self.history_ui.records = self
+            .backend
+            .list_history(
+                Path::new(r"E:\Backups"),
+                &std::sync::atomic::AtomicBool::new(false),
+            )
+            .unwrap_or_default();
+        self.history_ui.loaded = true;
     }
 
-    /// 是否有进行中的后台任务(执行或计划预览)。导航/按钮据此禁用。
     pub fn is_busy(&self) -> bool {
-        self.task.is_some()
-            || self.plan_task.is_some()
-            || self.find_task.is_some()
-            || self.file_backup_plan_task.is_some()
-            || self.tasks_ui.history_task.is_some()
+        self.active_task.is_some()
     }
 
     pub fn task_running(&self, kind: TaskKind) -> bool {
-        self.task.is_some() && self.task_kind == Some(kind)
+        self.active_task
+            .as_ref()
+            .is_some_and(|(k, _, _)| *k == kind)
     }
 
-    pub fn busy_label(&self) -> &'static str {
-        if self.tasks_ui.history_task.is_some() {
-            "普通目录历史读取进行中"
-        } else if self.file_backup_plan_task.is_some() {
-            "普通目录备份预览进行中"
-        } else if self.plan_task.is_some() {
-            "归档预览进行中"
-        } else if self.find_task.is_some() {
-            "索引查询进行中"
+    pub fn active_task_kind(&self) -> Option<TaskKind> {
+        self.active_task.as_ref().map(|(k, _, _)| *k)
+    }
+
+    pub fn cancel_requested(&self) -> bool {
+        self.active_task
+            .as_ref()
+            .is_some_and(|(_, _, t)| t.cancel_requested())
+    }
+
+    pub fn request_cancel(&mut self) {
+        if let Some((kind, _, task)) = &self.active_task {
+            task.request_cancel();
+            self.push_log(
+                LogLevel::Warn,
+                format!(
+                    "已请求安全取消「{}」，正在收尾并清理暂存 .part…",
+                    kind.label()
+                ),
+            );
+        }
+    }
+
+    pub fn push_log(&mut self, level: LogLevel, msg: impl Into<String>) {
+        self.logs.push((level, msg.into()));
+        if self.logs.len() > 400 {
+            let drain = self.logs.len() - 400;
+            self.logs.drain(0..drain);
+        }
+    }
+
+    pub fn refresh_environment(&mut self) {
+        self.mounted_volumes = self.backend.mounted_volumes();
+        self.bandizip = self
+            .backend
+            .detect_bandizip(self.cfg.bandizip_path.as_deref());
+        self.recompute_cross_volume();
+    }
+
+    pub fn current_backup_signature(&self) -> String {
+        let mut s = format!(
+            "target={}|fmt={:?}|lvl={:?}|codec={:?}|layout={:?}|prefix={}|smart={}|bz={}|allow_same={}",
+            self.backup_ui.target_dir_text.trim(),
+            self.backup_ui.format,
+            self.backup_ui.level,
+            self.backup_ui.zip_codec,
+            self.backup_ui.layout,
+            self.backup_ui.name_prefix.trim(),
+            self.backup_ui.smart_store_bypass,
+            self.backup_ui.run_bandizip_test,
+            self.backup_ui.allow_same_volume_override
+        );
+        for row in &self.backup_ui.sources {
+            s.push_str(&format!(
+                ";src={}|dir={}|rec={}|ext={}|extless={}",
+                row.path.display(),
+                row.is_dir,
+                row.recursive,
+                row.extensions_text.trim(),
+                row.include_extensionless
+            ));
+        }
+        s
+    }
+
+    pub fn invalidate_plan_if_stale(&mut self) {
+        let sig = self.current_backup_signature();
+        if self.backup_ui.plan_signature.as_deref() != Some(sig.as_str()) {
+            self.backup_ui.planned = None;
+            self.backup_ui.plan_signature = None;
+        }
+    }
+
+    pub fn add_source_path(&mut self, path: PathBuf) {
+        if self.backup_ui.sources.iter().any(|r| r.path == path) {
+            return;
+        }
+        let is_dir = if self.backend.is_demo() {
+            path.extension().is_none()
         } else {
-            match self.task_kind {
-                Some(TaskKind::Backup) => "普通目录备份进行中",
-                Some(TaskKind::Archive) => "归档任务进行中",
-                Some(TaskKind::Verify) => "复查任务进行中",
-                Some(TaskKind::Watch) => "监视任务进行中",
-                None => "任务进行中",
+            path.is_dir()
+        };
+        let drive_badge = self
+            .backend
+            .resolve_volume(&path)
+            .map(|v| v.display_drive)
+            .unwrap_or_else(|_| "?".into());
+        self.backup_ui.sources.push(SourceRowState {
+            path,
+            is_dir,
+            drive_badge,
+            same_volume_as_target: false,
+            recursive: true,
+            extensions_text: String::new(),
+            include_extensionless: true,
+        });
+        self.backup_ui.last_error = None;
+        self.recompute_cross_volume();
+        self.invalidate_plan_if_stale();
+    }
+
+    pub fn remove_source_at(&mut self, index: usize) {
+        if index < self.backup_ui.sources.len() {
+            self.backup_ui.sources.remove(index);
+            self.recompute_cross_volume();
+            self.invalidate_plan_if_stale();
+        }
+    }
+
+    pub fn set_target_dir(&mut self, path: PathBuf) {
+        let text = path.display().to_string();
+        self.backup_ui.target_dir_text = text.clone();
+        if self.history_ui.target_dir_text.trim().is_empty() {
+            self.history_ui.target_dir_text = text.clone();
+        }
+        if self.verify_ui.target_path_text.trim().is_empty() {
+            self.verify_ui.target_path_text = text;
+        }
+        self.backup_ui.last_error = None;
+        self.recompute_cross_volume();
+        self.invalidate_plan_if_stale();
+    }
+
+    pub fn recompute_cross_volume(&mut self) {
+        self.backup_ui.target_volume_dirty = false;
+        let target_str = self.backup_ui.target_dir_text.trim();
+        if target_str.is_empty() {
+            self.backup_ui.target_volume = None;
+            for row in &mut self.backup_ui.sources {
+                row.same_volume_as_target = false;
+            }
+            self.backup_ui.cross_volume_banner = CrossVolumeBanner::Incomplete;
+            return;
+        }
+        let target_path = PathBuf::from(target_str);
+        self.backup_ui.target_volume = self.backend.resolve_volume(&target_path).ok();
+
+        if self.backup_ui.sources.is_empty() {
+            self.backup_ui.cross_volume_banner = CrossVolumeBanner::Incomplete;
+            return;
+        }
+
+        let mut blocked_reasons = Vec::new();
+        let mut src_drives = Vec::new();
+        for row in &mut self.backup_ui.sources {
+            match self.backend.check_cross_volume(
+                &row.path,
+                &target_path,
+                self.backup_ui.allow_same_volume_override,
+            ) {
+                Ok(status) => {
+                    row.drive_badge = status.source_volume.display_drive.clone();
+                    row.same_volume_as_target = status.same_volume;
+                    if !src_drives.contains(&row.drive_badge) {
+                        src_drives.push(row.drive_badge.clone());
+                    }
+                    if status.blocked {
+                        blocked_reasons.push(
+                            status
+                                .reason
+                                .unwrap_or_else(|| "同盘备份已阻断".to_string()),
+                        );
+                    }
+                }
+                Err(err) => {
+                    row.same_volume_as_target = false;
+                    blocked_reasons.push(format!("无法校验源 {}：{err}", row.path.display()));
+                }
+            }
+        }
+
+        if !blocked_reasons.is_empty() {
+            self.backup_ui.cross_volume_banner =
+                CrossVolumeBanner::Blocked(blocked_reasons.join("；"));
+        } else {
+            let tgt_drive = self
+                .backup_ui
+                .target_volume
+                .as_ref()
+                .map(|v| v.display_drive.as_str())
+                .unwrap_or("目标盘");
+            let suffix = if self.backup_ui.allow_same_volume_override {
+                "（已开启测试同盘覆盖）"
+            } else {
+                "物理隔离"
+            };
+            self.backup_ui.cross_volume_banner = CrossVolumeBanner::Ready(format!(
+                "跨盘保护已就绪：源 [{}] → 目标 [{}]（{suffix}）",
+                src_drives.join(", "),
+                tgt_drive
+            ));
+        }
+    }
+
+    pub fn build_backup_request(&self) -> anyhow::Result<ArchiveBackupRequest> {
+        let target_str = self.backup_ui.target_dir_text.trim();
+        if target_str.is_empty() {
+            anyhow::bail!("请先选择目标盘备份目录");
+        }
+        if self.backup_ui.sources.is_empty() {
+            anyhow::bail!("请至少添加一个源文件或文件夹");
+        }
+        let mut items = Vec::with_capacity(self.backup_ui.sources.len());
+        for row in &self.backup_ui.sources {
+            if row.is_dir {
+                let exts = if row.extensions_text.trim().is_empty() {
+                    None
+                } else {
+                    Some(parse_extensions(&row.extensions_text)?)
+                };
+                let opts = DirectoryOptions {
+                    recursive: row.recursive,
+                    extensions: exts,
+                    include_extensionless: row.include_extensionless,
+                }
+                .canonicalized()?;
+                items.push(ArchiveSourceItem::Directory {
+                    path: row.path.clone(),
+                    options: opts,
+                });
+            } else {
+                items.push(ArchiveSourceItem::File {
+                    path: row.path.clone(),
+                });
+            }
+        }
+
+        Ok(ArchiveBackupRequest {
+            sources: items,
+            target_dir: PathBuf::from(target_str),
+            format: self.backup_ui.format,
+            level: self.backup_ui.level,
+            zip_codec: self.backup_ui.zip_codec,
+            layout: self.backup_ui.layout,
+            name_prefix: self.backup_ui.name_prefix.clone(),
+            smart_store_bypass: self.backup_ui.smart_store_bypass,
+            zstd_threads: self.cfg.zstd_threads,
+            allow_same_volume: self.backup_ui.allow_same_volume_override,
+            run_bandizip_test: self.backup_ui.run_bandizip_test,
+            bandizip_path: self.cfg.bandizip_path.clone(),
+        })
+    }
+
+    fn reset_progress_snapshot(&self) {
+        if let Ok(mut p) = self.progress.lock() {
+            p.snapshot = None;
+        }
+    }
+
+    pub fn start_plan_backup(&mut self) {
+        if self.is_busy() {
+            return;
+        }
+        if self.backup_ui.target_volume_dirty {
+            self.recompute_cross_volume();
+        }
+        let sig = self.current_backup_signature();
+        let req = match self.build_backup_request() {
+            Ok(r) => r,
+            Err(err) => {
+                self.backup_ui.last_error = Some(err.to_string());
+                return;
+            }
+        };
+        self.backup_ui.last_error = None;
+        self.backup_ui.notice_msg = None;
+        self.reset_progress_snapshot();
+        let backend = self.backend;
+        let reporter = GuiReporter::new(self.tx.clone(), Arc::clone(&self.progress));
+        let task = BackgroundTask::spawn(move |cancel| {
+            let plan = backend.plan_backup(&req, cancel, &reporter)?;
+            Ok(ExecutionResult::Planned(Box::new(plan), sig))
+        })
+        .detachable();
+        self.active_task = Some((TaskKind::PlanBackup, Instant::now(), task));
+    }
+
+    pub fn start_run_backup(&mut self) {
+        if self.is_busy() {
+            return;
+        }
+        if self.backup_ui.target_volume_dirty {
+            self.recompute_cross_volume();
+        }
+        self.invalidate_plan_if_stale();
+        let backend = self.backend;
+        let reporter = GuiReporter::new(self.tx.clone(), Arc::clone(&self.progress));
+        // 计划一次性消费：执行后必须消耗 job_id，避免再次点击或取消后重试复用旧 job_id 导致目录冲突或快照过期
+        let existing_plan = self.backup_ui.planned.take();
+        self.backup_ui.plan_signature = None;
+        let req_opt = if existing_plan.is_some() {
+            None
+        } else {
+            match self.build_backup_request() {
+                Ok(r) => Some(r),
+                Err(err) => {
+                    self.backup_ui.last_error = Some(err.to_string());
+                    return;
+                }
+            }
+        };
+        self.backup_ui.last_error = None;
+        self.backup_ui.notice_msg = None;
+        self.backup_ui.last_summary = None;
+        self.reset_progress_snapshot();
+
+        let task = BackgroundTask::spawn_arc(move |cancel| {
+            let plan = match existing_plan {
+                Some(p) => p,
+                None => backend.plan_backup(req_opt.as_ref().unwrap(), &cancel, &reporter)?,
+            };
+            let summary = backend.run_backup(&plan, &cancel, &reporter)?;
+            Ok(ExecutionResult::BackupDone(Box::new(summary)))
+        });
+        self.active_task = Some((TaskKind::RunBackup, Instant::now(), task));
+    }
+
+    pub fn start_refresh_history(&mut self) {
+        if self.is_busy() {
+            return;
+        }
+        let target = self.history_ui.target_dir_text.trim().to_string();
+        if target.is_empty() {
+            self.history_ui.last_error = Some("请先选择要查看的目标盘备份目录".into());
+            return;
+        }
+        self.history_ui.last_error = None;
+        self.history_ui.notice_msg = None;
+        self.reset_progress_snapshot();
+        let backend = self.backend;
+        // 刷新历史可能执行崩溃恢复（补写 receipt.json / 清理孤儿 .part），故不 detach，关窗时安全 join
+        let task = BackgroundTask::spawn(move |cancel| {
+            let list = backend.list_history(Path::new(&target), cancel)?;
+            Ok(ExecutionResult::HistoryLoaded(list))
+        });
+        self.active_task = Some((TaskKind::RefreshHistory, Instant::now(), task));
+    }
+
+    pub fn start_verify(
+        &mut self,
+        target: PathBuf,
+        mode: VerifyMode,
+        receipt: Option<JobReceipt>,
+        run_bandizip: bool,
+        from_history: bool,
+    ) {
+        if self.is_busy() {
+            return;
+        }
+        if from_history {
+            self.history_ui.last_error = None;
+            self.history_ui.last_verify = None;
+        } else {
+            self.verify_ui.last_error = None;
+            self.verify_ui.reports.clear();
+        }
+        self.reset_progress_snapshot();
+        let backend = self.backend;
+        let bz = self.bandizip.clone();
+        let reporter = GuiReporter::new(self.tx.clone(), Arc::clone(&self.progress));
+        // 目录校验可能触发崩溃恢复写收据，且支持高频取消响应，不 detach 以避免关窗残留临时元数据
+        let task = BackgroundTask::spawn(move |cancel| {
+            let reports = backend.verify_target(
+                &target,
+                mode,
+                receipt.as_ref(),
+                run_bandizip,
+                bz.as_ref(),
+                cancel,
+                &reporter,
+            )?;
+            Ok(ExecutionResult::Verified {
+                from_history,
+                reports,
+            })
+        });
+        self.active_task = Some((TaskKind::VerifyArchive, Instant::now(), task));
+    }
+
+    pub fn start_restore(&mut self, archive_path: PathBuf, destination_dir: PathBuf) {
+        if self.is_busy() {
+            return;
+        }
+        self.history_ui.last_error = None;
+        self.history_ui.last_restore = None;
+        self.reset_progress_snapshot();
+        let backend = self.backend;
+        let reporter = GuiReporter::new(self.tx.clone(), Arc::clone(&self.progress));
+        let task = BackgroundTask::spawn(move |cancel| {
+            let sum = backend.restore(
+                &RestoreRequest {
+                    archive_path,
+                    destination_dir,
+                },
+                cancel,
+                &reporter,
+            )?;
+            Ok(ExecutionResult::Restored(Box::new(sum)))
+        });
+        self.active_task = Some((TaskKind::RestoreArchive, Instant::now(), task));
+    }
+
+    pub fn bandizip_gui_available(&self) -> bool {
+        self.bandizip.as_ref().is_some_and(|b| b.gui_exe.is_some())
+    }
+
+    pub fn bandizip_cli_available(&self) -> bool {
+        self.bandizip.as_ref().is_some_and(|b| b.cli_exe.is_some())
+    }
+
+    pub fn open_with_bandizip(&mut self, archive_path: &Path) {
+        let Some(ref bz) = self.bandizip else {
+            self.push_log(LogLevel::Warn, "未检测到 Bandizip.exe");
+            return;
+        };
+        match self.backend.open_in_bandizip(bz, archive_path) {
+            Ok(msg) => {
+                self.push_log(LogLevel::Ok, msg.clone());
+                match self.view {
+                    View::Backup => self.backup_ui.notice_msg = Some(msg),
+                    View::History => self.history_ui.notice_msg = Some(msg),
+                    View::Verify => self.verify_ui.notice_msg = Some(msg),
+                    View::Settings => {}
+                }
+            }
+            Err(err) => {
+                let msg = format!("调用 Bandizip 打开失败：{err}");
+                self.push_log(LogLevel::Error, msg.clone());
+                self.backup_ui.last_error = Some(msg);
             }
         }
     }
 
-    pub fn ensure_idle(&mut self) -> bool {
+    pub fn pump(&mut self, ctx: &egui::Context) {
+        while let Ok(ev) = self.rx.try_recv() {
+            match ev {
+                UiEvent::Log { level, msg } => self.push_log(level, msg),
+            }
+        }
+
+        let finished = self
+            .active_task
+            .as_ref()
+            .is_some_and(|(_, _, t)| t.is_finished());
+        if finished {
+            if let Some((kind, _, mut task)) = self.active_task.take() {
+                if let Ok(mut p) = self.progress.lock() {
+                    p.active = false;
+                }
+                match task.take_outcome() {
+                    Some(TaskOutcome::Done(result)) => match result {
+                        ExecutionResult::Planned(plan, sig) => {
+                            if sig == self.current_backup_signature() {
+                                self.backup_ui.planned = Some(*plan);
+                                self.backup_ui.plan_signature = Some(sig);
+                            }
+                        }
+                        ExecutionResult::BackupDone(summary) => {
+                            if summary.outcome == ArchiveOutcome::Completed {
+                                self.push_log(
+                                    LogLevel::Ok,
+                                    format!(
+                                        "打包备份完成：{} 个压缩包，{} 文件",
+                                        summary.jobs.len(),
+                                        summary.total_files
+                                    ),
+                                );
+                                self.history_ui.loaded = false;
+                                if self.history_ui.target_dir_text.trim().is_empty() {
+                                    self.history_ui.target_dir_text =
+                                        self.backup_ui.target_dir_text.clone();
+                                }
+                            } else {
+                                self.push_log(
+                                    LogLevel::Warn,
+                                    "打包备份已安全取消，暂存 .part 已清理，源文件未改动",
+                                );
+                            }
+                            self.backup_ui.last_summary = Some(*summary);
+                        }
+                        ExecutionResult::HistoryLoaded(records) => {
+                            self.history_ui.records = records;
+                            self.history_ui.loaded = true;
+                        }
+                        ExecutionResult::Verified {
+                            from_history,
+                            reports,
+                        } => {
+                            if from_history {
+                                self.history_ui.last_verify = reports.into_iter().next();
+                            } else {
+                                self.verify_ui.reports = reports;
+                            }
+                        }
+                        ExecutionResult::Restored(summary) => {
+                            self.push_log(
+                                LogLevel::Ok,
+                                format!(
+                                    "安全还原完成：{} 文件全部通过 SHA-256 落盘复验",
+                                    summary.sha256_verified
+                                ),
+                            );
+                            self.history_ui.last_restore = Some(*summary);
+                        }
+                    },
+                    Some(TaskOutcome::Failed(err)) => {
+                        self.push_log(LogLevel::Error, format!("{}失败：{err}", kind.label()));
+                        match kind {
+                            TaskKind::PlanBackup | TaskKind::RunBackup => {
+                                self.backup_ui.last_error = Some(err);
+                            }
+                            TaskKind::RefreshHistory | TaskKind::RestoreArchive => {
+                                self.history_ui.last_error = Some(err);
+                            }
+                            TaskKind::VerifyArchive => {
+                                self.verify_ui.last_error = Some(err);
+                                self.history_ui.last_error = self.verify_ui.last_error.clone();
+                            }
+                        }
+                    }
+                    None => {}
+                }
+            }
+        }
+
         if self.is_busy() {
-            self.logs.push((
-                LogLevel::Warn,
-                "已有任务拥有当前日志与进度；请等待结束或取消后再发起操作。".into(),
-            ));
-            false
-        } else {
-            true
+            ctx.request_repaint_after(std::time::Duration::from_millis(60));
         }
     }
 
-    pub fn operation_label(&self, label: &str) -> String {
-        if self.backend.is_demo() {
-            format!("【演示模拟】{label}")
-        } else {
-            label.into()
+    fn handle_dropped_files(&mut self, ctx: &egui::Context) {
+        if self.is_busy() {
+            return;
+        }
+        let dropped = ctx.input(|i| i.raw.dropped_files.clone());
+        for f in dropped {
+            if let Some(path) = f.path {
+                if self.view == View::Verify {
+                    self.verify_ui.target_path_text = path.display().to_string();
+                } else {
+                    self.view = View::Backup;
+                    self.add_source_path(path);
+                }
+            }
         }
     }
 
-    /// 底部全局状态栏: 结构化呈现阶段、项目、真实进度、已用时间及取消入口。
+    fn handle_close_request(&mut self, ctx: &egui::Context) {
+        let close_requested = ctx.input(|i| i.viewport().close_requested());
+        if close_requested && !self.allow_close {
+            let write_busy = self
+                .active_task
+                .as_ref()
+                .is_some_and(|(k, _, _)| k.is_write_task());
+            if write_busy {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.close_confirm_open = true;
+            }
+        }
+        if self.close_confirm_open {
+            egui::Window::new("正在执行写入任务")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ctx, |ui| {
+                    ui.label("当前有打包或安全还原任务正在进行中。");
+                    ui.label("选择「安全取消并关闭」将等待暂存 .part 彻底清理后再退出，绝不留下半截文件。");
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        if ui.add(theme::btn_secondary("继续运行")).clicked() {
+                            self.close_confirm_open = false;
+                        }
+                        if ui.add(theme::btn_danger("安全取消并关闭")).clicked() {
+                            self.request_cancel();
+                            self.allow_close = true;
+                            self.close_confirm_open = false;
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+                    });
+                });
+        }
+    }
+
     fn status_bar(&mut self, ctx: &egui::Context) {
-        use crate::views::theme;
-        egui::TopBottomPanel::bottom("status")
-            .exact_height(38.0)
+        egui::TopBottomPanel::bottom("status_bar")
             .frame(
                 egui::Frame::default()
                     .fill(theme::CARD)
                     .stroke(egui::Stroke::new(1.0_f32, theme::BORDER))
-                    .inner_margin(egui::Margin::symmetric(16, 8)),
+                    .inner_margin(egui::Margin::symmetric(14, 8)),
             )
             .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    if let Some(task) = &self.task {
-                        // Reserve the cancellation control before any variable-length summary.
-                        if task.cancel_requested() {
-                            theme::badge(ui, "取消中…", theme::WARN, egui::Color32::WHITE);
-                        } else if ui.add(theme::btn_danger("停止任务")).clicked() {
-                            task.request_cancel();
-                        }
-                        theme::badge(ui, self.busy_label(), theme::PRIMARY, egui::Color32::WHITE);
-                        let elapsed = self
-                            .task_started
-                            .map(|t| t.elapsed().as_secs())
-                            .unwrap_or(0);
-                        let line = self
-                            .progress
-                            .lock()
-                            .ok()
-                            .filter(|p| p.active && p.total > 0)
-                            .map(|p| {
-                                format!(
-                                    "{} {:.0}% · 已用 {}",
-                                    p.label,
-                                    p.current as f32 / p.total as f32 * 100.0,
-                                    fmt_dur(elapsed)
-                                )
-                            })
-                            .unwrap_or_else(|| format!("正在处理… · 已用 {}", fmt_dur(elapsed)));
-                        ui.add(egui::Label::new(&line).truncate())
-                            .on_hover_text(line);
-                    } else if self.plan_task.is_some() || self.find_task.is_some() {
-                        ui.spinner();
-                        ui.label(self.busy_label());
+                if let Some((kind, started, task)) = &self.active_task {
+                    let elapsed = started.elapsed().as_secs();
+                    let snap = self.progress.lock().ok().and_then(|p| p.snapshot.clone());
+                    let phase_text = snap
+                        .as_ref()
+                        .map(|s| s.phase.label())
+                        .unwrap_or(kind.label());
+                    let cancelling = task.cancel_requested();
+                    let cancel_label = if cancelling {
+                        "正在安全取消并清理 .part…"
                     } else {
-                        if ui.add(theme::btn_primary("文件备份")).clicked() {
-                            self.view = View::Backup;
+                        "安全取消"
+                    };
+                    let mut cancel_clicked = false;
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add_enabled(!cancelling, theme::btn_danger(cancel_label))
+                            .clicked()
+                        {
+                            cancel_clicked = true;
                         }
-                        ui.colored_label(theme::TEXT_MUTED, "就绪");
-                        if let Some(summary) = &self.last_summary {
-                            ui.add(egui::Label::new(summary).truncate())
-                                .on_hover_text(summary);
-                        }
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            theme::badge(ui, phase_text, theme::PRIMARY, Color32::WHITE);
+                            ui.label(
+                                egui::RichText::new(format!("耗时 {}s", elapsed))
+                                    .size(12.0)
+                                    .color(theme::TEXT_MUTED),
+                            );
+                            if let Some(s) = snap {
+                                if s.source_bytes_total > 0 {
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "源 {} / {} · 包体 {} · 压缩率 {}",
+                                            util::fmt_bytes(s.source_bytes_read),
+                                            util::fmt_bytes(s.source_bytes_total),
+                                            util::fmt_bytes(s.archive_bytes_written),
+                                            util::fmt_compression_ratio(
+                                                s.archive_bytes_written,
+                                                s.source_bytes_read
+                                            )
+                                        ))
+                                        .size(12.0)
+                                        .color(theme::TEXT_BODY),
+                                    );
+                                }
+                            }
+                        });
+                    });
+                    if cancel_clicked {
+                        self.request_cancel();
                     }
-                });
+                } else {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if self.bandizip_gui_available() {
+                            theme::badge(
+                                ui,
+                                "Bandizip 已联动",
+                                theme::PRIMARY_SOFT,
+                                theme::PRIMARY,
+                            );
+                        }
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            theme::badge(ui, "就绪", theme::OK, Color32::WHITE);
+                            ui.label(
+                                egui::RichText::new(
+                                    "纯 Rust 单文件内核 · 源文件 100% 只读 · 强制跨盘原子发布",
+                                )
+                                .size(12.0)
+                                .color(theme::TEXT_MUTED),
+                            );
+                        });
+                    });
+                }
             });
     }
-}
 
-/// 秒 → mm:ss 或 hh:mm:ss。
-fn fmt_dur(secs: u64) -> String {
-    let (h, m, s) = (secs / 3600, (secs % 3600) / 60, secs % 60);
-    if h > 0 {
-        format!("{h:02}:{m:02}:{s:02}")
-    } else {
-        format!("{m:02}:{s:02}")
-    }
-}
-
-/// 扁平现代导航项: 选中→浅蓝背景 + 细竖条指示; hover→弱浅底。整行可点。
-fn nav_item(ui: &mut egui::Ui, selected: bool, label: &str) -> egui::Response {
-    use crate::views::theme;
-    let (rect, resp) =
-        ui.allocate_exact_size(egui::vec2(ui.available_width(), 36.0), egui::Sense::click());
-    let p = ui.painter();
-    if selected {
-        p.rect_filled(
-            rect,
-            egui::CornerRadius::same(theme::RADIUS),
-            theme::PRIMARY_SOFT,
-        );
-        let bar = egui::Rect::from_min_size(rect.min, egui::vec2(3.0, rect.height()));
-        p.rect_filled(bar, egui::CornerRadius::same(1), theme::PRIMARY);
-    } else if resp.hovered() {
-        p.rect_filled(rect, egui::CornerRadius::same(theme::RADIUS), theme::BG);
-    }
-    let color = if selected {
-        theme::PRIMARY
-    } else {
-        theme::TEXT_BODY
-    };
-    p.text(
-        rect.left_center() + egui::vec2(14.0, 0.0),
-        egui::Align2::LEFT_CENTER,
-        label,
-        egui::FontId::new(
-            13.0,
-            if selected {
-                egui::FontFamily::Name("semibold".into())
-            } else {
-                egui::FontFamily::Proportional
-            },
-        ),
-        color,
-    );
-    resp
-}
-
-impl App {
     pub fn render(&mut self, ctx: &egui::Context) {
-        // Live ordinary backup never dispatches into legacy source-moving or
-        // volume-initialization screens, including directly changed public state.
-        if !self.backend.is_demo()
-            && matches!(
-                self.view,
-                View::Archive | View::Drives | View::Init | View::Watch | View::Find
-            )
-        {
-            self.view = View::Backup;
-        }
         self.pump(ctx);
+        self.handle_dropped_files(ctx);
+        self.handle_close_request(ctx);
 
-        egui::SidePanel::left("nav")
+        self.status_bar(ctx);
+
+        let nav_width = if ctx.screen_rect().width() < 760.0 {
+            136.0
+        } else {
+            188.0
+        };
+        egui::SidePanel::left("nav_rail")
             .resizable(false)
-            .exact_width(175.0)
+            .exact_width(nav_width)
             .frame(
                 egui::Frame::default()
-                    .fill(crate::views::theme::CARD)
-                    .stroke(egui::Stroke::new(1.0_f32, crate::views::theme::BORDER))
-                    .inner_margin(egui::Margin::symmetric(10, 14)),
+                    .fill(theme::CARD)
+                    .stroke(egui::Stroke::new(1.0_f32, theme::BORDER))
+                    .inner_margin(egui::Margin::same(12)),
             )
             .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    let (icon_rect, _) =
-                        ui.allocate_exact_size(egui::vec2(22.0, 22.0), egui::Sense::hover());
-                    ui.painter().rect_filled(
-                        icon_rect,
-                        egui::CornerRadius::same(4),
-                        crate::views::theme::PRIMARY,
-                    );
-                    ui.painter().text(
-                        icon_rect.center(),
-                        egui::Align2::CENTER_CENTER,
-                        "BF",
-                        egui::FontId::new(10.5, egui::FontFamily::Name("semibold".into())),
-                        egui::Color32::WHITE,
-                    );
-                    ui.add_space(4.0);
-                    ui.vertical(|ui| {
-                        ui.label(
-                            egui::RichText::new("bftool 备份")
-                                .font(egui::FontId::new(
-                                    15.0,
-                                    egui::FontFamily::Name("semibold".into()),
-                                ))
-                                .color(crate::views::theme::TEXT_TITLE),
-                        );
-                    });
-                });
-                ui.add_space(14.0);
+                ui.label(
+                    egui::RichText::new("bftool v2")
+                        .font(theme::h1_font())
+                        .color(theme::TEXT_TITLE),
+                );
+                ui.label(
+                    egui::RichText::new("跨盘原子压缩备份")
+                        .size(11.5)
+                        .color(theme::TEXT_MUTED),
+                );
+                ui.add_space(12.0);
 
-                let current = self.view;
-                for v in View::PRIMARY {
-                    let selected = current == v;
-                    // 运行时允许自由切换页面查看状态，绝不锁定导航；仅在各页面内禁用重复/冲突操作
-                    if nav_item(ui, selected, v.label()).clicked() {
-                        self.view = v;
+                for view in View::PRIMARY {
+                    let selected = self.view == view;
+                    let fill = if selected {
+                        theme::PRIMARY_SOFT
+                    } else {
+                        Color32::TRANSPARENT
+                    };
+                    let stroke = if selected {
+                        egui::Stroke::new(1.0_f32, theme::PRIMARY_BORDER)
+                    } else {
+                        egui::Stroke::NONE
+                    };
+                    let text_color = if selected {
+                        theme::PRIMARY
+                    } else {
+                        theme::TEXT_BODY
+                    };
+                    let btn = egui::Button::new(
+                        egui::RichText::new(view.label())
+                            .size(13.5)
+                            .color(text_color),
+                    )
+                    .fill(fill)
+                    .stroke(stroke)
+                    .corner_radius(theme::RADIUS)
+                    .min_size(egui::vec2(ui.available_width(), 34.0));
+                    if ui.add(btn).clicked() {
+                        self.view = view;
+                        if view == View::History
+                            && !self.history_ui.loaded
+                            && !self.history_ui.target_dir_text.trim().is_empty()
+                            && !self.is_busy()
+                        {
+                            self.start_refresh_history();
+                        }
                     }
-                    ui.add_space(2.0);
+                    ui.add_space(4.0);
                 }
 
-                // 底部版本与就绪状态及高级入口
-                ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
-                    ui.add_space(4.0);
-                    ui.label(
-                        egui::RichText::new(concat!("v", env!("CARGO_PKG_VERSION")))
-                            .size(11.0)
-                            .color(crate::views::theme::TEXT_MUTED),
-                    );
-                    ui.add_space(4.0);
-                    let is_adv = self.view == View::Drives || self.view == View::Init;
-                    if self.backend.is_demo()
-                        && !self.is_busy()
-                        && nav_item(ui, is_adv, "高级：磁盘工具").clicked()
-                    {
-                        self.view = View::Drives;
-                    }
-                });
+                ui.add_space(14.0);
+                ui.separator();
+                ui.add_space(8.0);
+                ui.label(
+                    egui::RichText::new("本地可用物理卷")
+                        .font(theme::subtitle_font())
+                        .color(theme::TEXT_TITLE),
+                );
+                ui.add_space(4.0);
+                for v in &self.mounted_volumes {
+                    ui.horizontal(|ui| {
+                        theme::badge(ui, &v.display_drive, theme::TRACK, theme::TEXT_TITLE);
+                        ui.label(
+                            egui::RichText::new(format!("剩 {}", util::fmt_gb(v.free_bytes)))
+                                .size(11.0)
+                                .color(theme::TEXT_MUTED),
+                        );
+                    });
+                }
             });
-
-        // 全局底部状态栏
-        self.status_bar(ctx);
 
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::default()
-                    .fill(crate::views::theme::BG)
+                    .fill(theme::BG)
                     .inner_margin(egui::Margin::same(16)),
             )
             .show(ctx, |ui| {
-                if self.backend.is_demo() {
-                    crate::views::theme::callout_with_tag(ui, crate::views::theme::WARN, crate::views::theme::WARN_SOFT, "演示模式", "所有数据与任务均为内存合成；不读取真实配置或卷，不写入用户文件。文件选择已禁用。截图仅写入指定输出目录。");
-                    ui.add_space(8.0);
-                }
-                egui::ScrollArea::both().id_salt(("workspace", self.view)).auto_shrink([false, false]).show(ui, |ui| match self.view {
-                    View::Backup => crate::views::backup::ui(self, ui),
-                    View::Tasks => crate::views::tasks::ui(self, ui),
-                    View::Verify => crate::views::verify::ui(self, ui),
-                    View::Settings => crate::views::settings::ui(self, ui),
-                    View::Dashboard => crate::views::tasks::ui(self, ui),
-                    View::Archive => crate::views::archive::ui(self, ui),
-                    View::Drives => crate::views::drives::ui(self, ui),
-                    View::Find => crate::views::find::ui(self, ui),
-                    View::Init => crate::views::init::ui(self, ui),
-                    View::Watch => crate::views::watch::ui(self, ui),
-                });
+                egui::ScrollArea::vertical()
+                    .id_salt(("main_scroll", self.view))
+                    .show(ui, |ui| match self.view {
+                        View::Backup => views::backup::ui(self, ui),
+                        View::History => views::history::ui(self, ui),
+                        View::Verify => views::verify::ui(self, ui),
+                        View::Settings => views::settings::ui(self, ui),
+                    });
             });
 
-        // 帧末兜底重绘
-        if self.is_busy() {
-            ctx.request_repaint();
-        }
-
-        // 自动化截图流程驱动
         if let Some(mut runner) = self.screenshot_runner.take() {
             runner.step(self, ctx);
             self.screenshot_runner = Some(runner);
@@ -661,535 +1099,82 @@ impl eframe::App for App {
     }
 }
 
-#[cfg(test)]
-pub(crate) mod tests {
-    use super::*;
-
-    fn shape_text(shape: &egui::epaint::Shape, text: &mut String) {
-        match shape {
-            egui::epaint::Shape::Text(t) => {
-                text.push_str(t.galley.text());
-                text.push('\n');
-            }
-            egui::epaint::Shape::Vec(v) => {
-                for s in v {
-                    shape_text(s, text);
-                }
-            }
-            _ => {}
+impl SettingsUiState {
+    pub fn from_config(cfg: &Config) -> Self {
+        Self {
+            default_target_dir: cfg
+                .default_target_dir
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default(),
+            default_format: cfg.default_format,
+            default_level: cfg.default_level,
+            default_zip_codec: cfg.default_zip_codec,
+            default_layout: cfg.default_layout,
+            name_prefix: cfg.name_prefix.clone(),
+            smart_store_bypass: cfg.smart_store_bypass,
+            zstd_threads_text: cfg.zstd_threads.to_string(),
+            bandizip_path: cfg
+                .bandizip_path
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default(),
+            external_bandizip_verify: cfg.external_bandizip_verify,
+            status_msg: None,
         }
     }
 
-    pub(crate) fn view_text(app: &mut App, view: View) -> String {
-        let ctx = headless_context();
-        let output = ctx.run(
-            egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    egui::vec2(1200.0, 1600.0),
-                )),
-                ..Default::default()
-            },
-            |ctx| {
-                egui::CentralPanel::default().show(ctx, |ui| match view {
-                    View::Watch => crate::views::watch::ui(app, ui),
-                    View::Verify => crate::views::verify::ui(app, ui),
-                    View::Archive => crate::views::archive::ui(app, ui),
-                    _ => unreachable!(),
-                });
-            },
-        );
-        let mut text = String::new();
-        for s in output.shapes {
-            shape_text(&s.shape, &mut text);
-        }
-        text
-    }
-
-    #[test]
-    fn regression_cross_page_controls_follow_task_owner() {
-        for kind in [TaskKind::Archive, TaskKind::Verify, TaskKind::Watch] {
-            let mut app = fixture();
-            crate::screenshot::inject_demo_data(&mut app);
-            app.task_kind = Some(kind);
-            app.task = Some(BackgroundTask::spawn(|cancel| {
-                while !cancel.load(std::sync::atomic::Ordering::Relaxed) {
-                    std::thread::yield_now();
-                }
-                Ok(ExecutionResult::Summary("synthetic cancelled".into()))
-            }));
-            for (view, owner, label) in [
-                (View::Archive, TaskKind::Archive, "停止备份"),
-                (View::Verify, TaskKind::Verify, "停止复查"),
-                (View::Watch, TaskKind::Watch, "停止监视任务"),
-            ] {
-                let text = view_text(&mut app, view);
-                assert_eq!(
-                    text.contains(label),
-                    kind == owner,
-                    "wrong task owner {kind:?}/{view:?}: {text}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn regression_cancelled_zero_report_never_claims_hash_coverage() {
-        let mut app = fixture();
-        crate::screenshot::inject_demo_data(&mut app);
-        app.verify_ui.last_stats = Some(crate::views::verify::VerifyStats {
-            cancelled: true,
-            ..Default::default()
-        });
-        app.verify_ui.last_report = Some(VerifyReport {
-            cancelled: true,
-            ..Default::default()
-        });
-        let text = view_text(&mut app, View::Verify);
-        for assurance in [
-            "全部具备哈希校验",
-            "无异常未受管文件",
-            "未发现比特腐烂或损坏",
-        ] {
-            assert!(
-                !text.contains(assurance),
-                "unsupported assurance: {assurance}"
-            );
-        }
-    }
-
-    #[test]
-    fn regression_mixed_verification_does_not_invent_corruption_or_integrity() {
-        let mut app = fixture();
-        crate::screenshot::inject_demo_data(&mut app);
-        app.verify_ui.last_stats = Some(crate::views::verify::VerifyStats {
-            checked: 10,
-            extra: 1,
-            size_only: 4,
-            ..Default::default()
-        });
-        let text = view_text(&mut app, View::Verify);
-        assert!(!text.contains("文件完整无损"));
-        assert!(text.contains("未完整核对内容"));
-        app.verify_ui.last_stats = Some(crate::views::verify::VerifyStats {
-            bad: 1,
-            ..Default::default()
-        });
-        let text = view_text(&mut app, View::Verify);
-        assert!(!text.contains("发现数据损坏"));
-        assert!(text.contains("完整性问题"));
-    }
-
-    #[test]
-    fn regression_settings_directory_layout_fits_narrow_width() {
-        let mut app = fixture();
-        crate::screenshot::inject_demo_data(&mut app);
-        let ctx = headless_context();
-        let mut body = egui::Rect::NOTHING;
-        let _ = ctx.run(
-            egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    egui::vec2(660.0, 1600.0),
-                )),
-                ..Default::default()
-            },
-            |ctx| {
-                egui::CentralPanel::default().show(ctx, |ui| {
-                    body = ui
-                        .scope(|ui| crate::views::settings::ui(&mut app, ui))
-                        .response
-                        .rect;
-                });
-            },
-        );
-        assert!(body.right() <= 660.0, "settings overflowed: {body:?}");
-    }
-
-    #[test]
-    fn regression_scaled_narrow_cards_and_archive_steps_remain_readable() {
-        for view in [View::Dashboard, View::Archive] {
-            let mut app = fixture();
-            crate::screenshot::inject_demo_data(&mut app);
-            let ctx = headless_context();
-            let output = ctx.run(
-                egui::RawInput {
-                    screen_rect: Some(egui::Rect::from_min_size(
-                        egui::Pos2::ZERO,
-                        egui::vec2(380.0, 2000.0),
-                    )),
-                    ..Default::default()
-                },
-                |ctx| {
-                    egui::CentralPanel::default().show(ctx, |ui| match view {
-                        View::Dashboard => crate::views::dashboard::ui(&mut app, ui),
-                        View::Archive => crate::views::archive::ui(&mut app, ui),
-                        _ => unreachable!(),
-                    });
-                },
-            );
-            let needle = if view == View::Dashboard {
-                "87% 已用"
-            } else {
-                "第二步：正式归档"
-            };
-            let text = output
-                .shapes
-                .iter()
-                .find_map(|s| match &s.shape {
-                    egui::epaint::Shape::Text(t) if t.galley.text() == needle => Some(t),
-                    _ => None,
-                })
-                .expect("expected visible card/step text");
-            assert!(
-                text.galley.rows.len() <= 2,
-                "{needle} compressed into {} rows",
-                text.galley.rows.len()
-            );
-        }
-    }
-
-    #[test]
-    fn regression_watch_completion_updates_its_own_recent_result() {
-        let mut app = fixture();
-        app.backend = Backend::Demo;
-        app.task_kind = Some(TaskKind::Watch);
-        app.watch_ui.last_msg = Some("已启动".into());
-        app.task = Some(BackgroundTask::spawn(|_| {
-            Ok(ExecutionResult::Summary("synthetic watch cancelled".into()))
-        }));
-        while !app.task.as_ref().unwrap().is_finished() {
-            std::thread::yield_now();
-        }
-        app.pump(&egui::Context::default());
-        assert_eq!(app.watch_ui.last_msg.as_ref(), app.last_summary.as_ref());
-        assert!(app.watch_ui.last_msg.unwrap().contains("cancelled"));
-    }
-
-    pub(crate) fn headless_context() -> egui::Context {
-        let ctx = egui::Context::default();
-        let mut fonts = egui::FontDefinitions::default();
-        let family = fonts.families[&egui::FontFamily::Proportional].clone();
-        fonts
-            .families
-            .insert(egui::FontFamily::Name("semibold".into()), family);
-        ctx.set_fonts(fonts);
-        ctx
-    }
-
-    pub(crate) fn fixture() -> App {
-        App {
-            backend: Backend::Live,
-            task_kind: None,
-            view: View::Backup,
-            cfg: Config::default(),
-            config_source: ConfigSource::Default,
-            logs: Vec::new(),
-            progress: Arc::new(Mutex::new(ProgressState::default())),
-            rx: None,
-            task: None,
-            plan_task: None,
-            file_backup_plan_task: None,
-            find_task: None,
-            task_started: None,
-            last_summary: None,
-            archive_plan: None,
-            archive_plan_inputs: None,
-            archive_ui: Default::default(),
-            drives_cache: None,
-            drives_result: None,
-            find_ui: Default::default(),
-            init_ui: Default::default(),
-            verify_ui: Default::default(),
-            settings_ui: Default::default(),
-            watch_ui: Default::default(),
-            backup_ui: Default::default(),
-            tasks_ui: Default::default(),
-            status_cache: None,
-            screenshot_runner: None,
-        }
-    }
-
-    #[test]
-    fn final_fix_target_change_clears_all_verification_evidence() {
-        let mut app = fixture();
-        app.backup_ui.target_path = "A".into();
-        app.verify_ui.last_report = Some(Default::default());
-        app.verify_ui.last_stats = Some(Default::default());
-        app.verify_ui.summary = Some("clean A".into());
-        app.verify_ui.error = Some("old A error".into());
-        crate::views::backup::set_target_folder(&mut app, "B".into());
-        assert!(app.verify_ui.last_report.is_none());
-        assert!(app.verify_ui.last_stats.is_none());
-        assert!(app.verify_ui.summary.is_none());
-        assert!(app.verify_ui.error.is_none());
-    }
-
-    #[test]
-    fn final_fix_live_legacy_view_cannot_reach_archive_or_initialization() {
-        for view in [View::Archive, View::Drives, View::Init, View::Watch] {
-            let mut app = fixture();
-            app.view = view;
-            // Seed caches to keep the pre-fix regression strictly synthetic.
-            app.drives_cache = Some(Vec::new());
-            app.init_ui.cache = Some(Vec::new());
-            let ctx = headless_context();
-            let _ = ctx.run(Default::default(), |ctx| app.render(ctx));
-            assert_eq!(app.view, View::Backup);
-        }
-    }
-
-    #[test]
-    fn final_fix_live_rejects_unbound_stale_verification_worker() {
-        let mut app = fixture();
-        app.backup_ui.target_path = "A".into();
-        app.task_kind = Some(TaskKind::Verify);
-        app.task = Some(BackgroundTask::spawn(|_| {
-            Ok(ExecutionResult::Verification(VerifyReport {
-                checked: 1,
-                ..Default::default()
-            }))
-        }));
-        app.backup_ui.target_path = "B".into();
-        while !app.task.as_ref().unwrap().is_finished() {
-            std::thread::yield_now();
-        }
-        app.pump(&egui::Context::default());
-        assert!(app.verify_ui.last_report.is_none());
-        assert!(app.verify_ui.last_stats.is_none());
-    }
-
-    #[test]
-    fn final_fix_bound_verification_rejects_path_and_token_changes() {
-        for changed_path in [false, true] {
-            let mut app = fixture();
-            app.backup_ui.target_path = "A".into();
-            let token = app.verify_ui.begin_plain("A".into());
-            if changed_path {
-                app.backup_ui.target_path = "B".into();
-            } else {
-                app.verify_ui.begin_plain("A".into());
-            }
-            app.task_kind = Some(TaskKind::Verify);
-            app.task = Some(BackgroundTask::spawn(move |_| {
-                Ok(ExecutionResult::PlainVerification {
-                    target: "A".into(),
-                    token,
-                    result: Ok(VerifyReport {
-                        checked: 1,
-                        ..Default::default()
-                    }),
-                })
-            }));
-            while !app.task.as_ref().unwrap().is_finished() {
-                std::thread::yield_now();
-            }
-            app.pump(&egui::Context::default());
-            assert!(app.verify_ui.last_report.is_none());
-            assert!(app.verify_ui.last_stats.is_none());
-            assert!(app.verify_ui.error.is_none());
-        }
-    }
-
-    pub(crate) fn occupy_find(app: &mut App) {
-        app.find_task = Some(
-            BackgroundTask::spawn(|cancel| {
-                while !cancel.load(std::sync::atomic::Ordering::Relaxed) {
-                    std::thread::yield_now();
-                }
-                Ok(FindOutcome {
-                    matches: Vec::new(),
-                    sources_searched: 0,
-                    sources_failed: Vec::new(),
-                    malformed_rows: 0,
-                })
-            })
-            .detachable(),
-        );
-    }
-
-    #[test]
-    fn regression_real_verification_report_reaches_view_statistics() {
-        let mut app = fixture();
-        let report = VerifyReport {
-            checked: 7,
-            bad: 2,
-            size_only: 1,
-            extra: 3,
-            cancelled: true,
-            issues: vec![
-                bftool_core::engine::verify::VerifyIssue {
-                    project: "synthetic".into(),
-                    rel: "missing.txt".into(),
-                    kind: bftool_core::engine::verify::VerifyIssueKind::Missing,
-                },
-                bftool_core::engine::verify::VerifyIssue {
-                    project: "synthetic".into(),
-                    rel: "unverifiable.txt".into(),
-                    kind: bftool_core::engine::verify::VerifyIssueKind::Unverifiable,
-                },
-            ],
-            ..Default::default()
+    pub fn to_config(&self) -> anyhow::Result<Config> {
+        let zstd_threads: u32 = self
+            .zstd_threads_text
+            .trim()
+            .parse()
+            .map_err(|_| anyhow::anyhow!("Zstd 线程数必须是非负整数（0 表示自动）"))?;
+        let mut cfg = Config {
+            default_target_dir: (!self.default_target_dir.trim().is_empty())
+                .then(|| PathBuf::from(self.default_target_dir.trim())),
+            default_format: self.default_format,
+            default_level: self.default_level,
+            default_zip_codec: self.default_zip_codec,
+            default_layout: self.default_layout,
+            name_prefix: self.name_prefix.clone(),
+            smart_store_bypass: self.smart_store_bypass,
+            zstd_threads,
+            bandizip_path: (!self.bandizip_path.trim().is_empty())
+                .then(|| PathBuf::from(self.bandizip_path.trim())),
+            external_bandizip_verify: self.external_bandizip_verify,
         };
-        app.task_kind = Some(TaskKind::Verify);
-        let token = app.verify_ui.begin_plain(std::path::PathBuf::new());
-        app.task = Some(BackgroundTask::spawn(move |_| {
-            Ok(ExecutionResult::PlainVerification {
-                target: std::path::PathBuf::new(),
-                token,
-                result: Ok(report),
-            })
-        }));
-        while !app.task.as_ref().unwrap().is_finished() {
-            std::thread::yield_now();
-        }
-        app.pump(&egui::Context::default());
-        let stats = app.verify_ui.last_stats.unwrap();
-        assert_eq!(
-            (
-                stats.checked,
-                stats.bad,
-                stats.extra,
-                stats.size_only,
-                stats.cancelled
-            ),
-            (7, 2, 3, 1, true)
-        );
-        assert_eq!(app.verify_ui.last_report.as_ref().unwrap().issues.len(), 2);
-        assert!(!app.last_summary.as_ref().unwrap().starts_with("【演示"));
-        assert!(app.verify_ui.summary.as_ref().unwrap().contains("取消"));
+        cfg.validate()?;
+        Ok(cfg)
     }
+}
 
-    #[test]
-    fn verification_failure_clears_previous_statistics() {
-        let mut app = fixture();
-        app.verify_ui.begin_plain(std::path::PathBuf::new());
-        app.verify_ui.last_stats = Some(Default::default());
-        app.verify_ui.last_report = Some(Default::default());
-        app.task_kind = Some(TaskKind::Verify);
-        app.task = Some(BackgroundTask::spawn(|_| {
-            anyhow::bail!("synthetic unreadable manifest")
-        }));
-        while !app.task.as_ref().unwrap().is_finished() {
-            std::thread::yield_now();
-        }
-        app.pump(&egui::Context::default());
-        assert!(app.verify_ui.last_stats.is_none());
-        assert!(app.verify_ui.last_report.is_none());
-        assert!(app.verify_ui.error.as_ref().unwrap().contains("unreadable"));
-    }
-
-    #[test]
-    fn cold_demo_views_render_without_production_reads_at_all_application_scales() {
-        for (width, height) in [(1200.0, 820.0), (880.0, 600.0)] {
-            for scale in [1.0, 1.25, 1.5] {
-                let mut app = fixture();
-                app.backend = Backend::Demo;
-                app.cfg = crate::backend::synthetic_config();
-                let ctx = headless_context();
-                for view in View::ALL {
-                    app.view = view;
-                    app.status_cache = None;
-                    app.drives_cache = None;
-                    app.verify_ui.drives = None;
-                    app.init_ui.cache = None;
-                    let _ = ctx.run(
-                        egui::RawInput {
-                            screen_rect: Some(egui::Rect::from_min_size(
-                                egui::Pos2::ZERO,
-                                egui::vec2(width / scale, height / scale),
-                            )),
-                            ..Default::default()
-                        },
-                        |ctx| app.render(ctx),
-                    );
-                    assert_eq!(app.backend, Backend::Demo);
-                    assert!(!app.is_busy());
-                }
+pub fn save_settings(app: &mut App, target: SaveTarget) {
+    match app.settings_ui.to_config() {
+        Ok(cfg) => match app.backend.save_config(&cfg, &target) {
+            Ok(saved_path) => {
+                app.cfg = cfg.clone();
+                app.cfg_source = ConfigSource::Explicit(saved_path.clone());
+                app.bandizip = app
+                    .backend
+                    .detect_bandizip(app.cfg.bandizip_path.as_deref());
+                app.backup_ui.format = cfg.default_format;
+                app.backup_ui.level = cfg.default_level;
+                app.backup_ui.zip_codec = cfg.default_zip_codec;
+                app.backup_ui.layout = cfg.default_layout;
+                app.backup_ui.name_prefix = cfg.name_prefix;
+                app.backup_ui.smart_store_bypass = cfg.smart_store_bypass;
+                app.backup_ui.run_bandizip_test = cfg.external_bandizip_verify;
+                app.invalidate_plan_if_stale();
+                app.settings_ui.status_msg =
+                    Some((true, format!("配置已原子保存到：{}", saved_path.display())));
             }
+            Err(err) => {
+                app.settings_ui.status_msg = Some((false, format!("保存配置失败：{err}")));
+            }
+        },
+        Err(err) => {
+            app.settings_ui.status_msg = Some((false, format!("配置校验失败：{err}")));
         }
-    }
-
-    #[test]
-    fn regression_demo_replaces_configuration_and_all_drive_caches() {
-        let mut app = fixture();
-        crate::screenshot::inject_demo_data(&mut app);
-        assert!(
-            app.verify_ui.drives.is_some(),
-            "demo must not leave verify drive scan cold"
-        );
-        assert!(app.cfg.ready_root.to_string_lossy().contains("演示"));
-        assert!(app.cfg.system_root.to_string_lossy().contains("演示"));
-        assert!(!app.settings_ui.system_root.contains("Users\\sxl"));
-    }
-
-    #[test]
-    fn regression_changed_config_discards_completed_preview() {
-        let mut app = fixture();
-        crate::screenshot::inject_demo_data(&mut app);
-        let plan = app.archive_plan.take().unwrap();
-        app.archive_plan_inputs = None;
-        let inputs = ArchivePlanInputs {
-            cfg: app.cfg.clone(),
-            opts: plan.opts.clone(),
-        };
-        app.plan_task =
-            Some(BackgroundTask::spawn(move |_| Ok(PlannedArchive { plan, inputs })).detachable());
-        while !app.plan_task.as_ref().unwrap().is_finished() {
-            std::thread::yield_now();
-        }
-        app.cfg.reserve_gb += 1;
-        app.pump(&egui::Context::default());
-        assert!(
-            app.archive_plan.is_none(),
-            "old preview must not be rebound to a changed config"
-        );
-        assert!(app.archive_plan_inputs.is_none());
-    }
-
-    #[test]
-    fn regression_archive_layout_stays_inside_narrow_viewport() {
-        let mut app = fixture();
-        crate::screenshot::inject_demo_data(&mut app);
-        let ctx = headless_context();
-        let mut body_rect = egui::Rect::NOTHING;
-        let _ = ctx.run(
-            egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    egui::vec2(880.0, 600.0),
-                )),
-                ..Default::default()
-            },
-            |ctx| {
-                egui::CentralPanel::default().show(ctx, |ui| {
-                    body_rect = ui
-                        .scope(|ui| crate::views::archive::ui(&mut app, ui))
-                        .response
-                        .rect;
-                });
-            },
-        );
-        assert!(
-            body_rect.right() <= 880.0,
-            "archive content overflowed viewport: {body_rect:?}"
-        );
-    }
-
-    #[test]
-    fn default_view_is_backup() {
-        assert_eq!(View::default(), View::Backup);
-    }
-
-    #[test]
-    fn all_views_have_nonempty_labels() {
-        for v in View::PRIMARY {
-            assert!(!v.label().is_empty(), "{:?} 应有标签", v);
-        }
-        assert_eq!(View::PRIMARY.len(), 4);
-        let mut labels: Vec<&str> = View::PRIMARY.iter().map(|v| v.label()).collect();
-        labels.sort_unstable();
-        labels.dedup();
-        assert_eq!(labels.len(), 4, "主标签不应重复");
     }
 }

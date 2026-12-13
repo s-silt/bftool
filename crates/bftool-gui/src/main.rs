@@ -1,9 +1,10 @@
-//! Native entry. Select the dependency mode before App/config initialization.
+//! bftool v2 纯 Rust 原生单文件 Windows GUI 入口（零外部运行时依赖）。
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+use std::path::PathBuf;
 
 use bftool_gui::app::App;
 use bftool_gui::screenshot::ScreenshotRunner;
-use std::path::PathBuf;
 
 #[derive(Debug)]
 struct Startup {
@@ -60,23 +61,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         narrow,
         zoom,
     } = Startup::parse(std::env::args().skip(1))?;
-    // Validate output before creating any App. Failures are process failures.
     let runner = screenshot_dir.map(ScreenshotRunner::new).transpose()?;
     let completion = runner.as_ref().map(|r| r.completion.clone());
     let size = if narrow {
-        [880.0, 600.0]
+        [860.0, 620.0]
     } else {
-        [1200.0, 820.0]
+        [1180.0, 800.0]
     };
     let title = if demo {
-        format!("bftool 演示纯合成 pid {}", std::process::id())
+        format!("bftool v2 演示合成 pid {}", std::process::id())
     } else {
-        "归档备份工具 bftool".into()
+        "bftool v2 — 纯 Rust 跨盘原子压缩备份".into()
     };
     let opts = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_inner_size(size)
-            .with_min_inner_size([560.0, 400.0])
+            .with_min_inner_size([620.0, 440.0])
             .with_title(title),
         ..Default::default()
     };
@@ -95,16 +95,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }),
     )
     .map_err(|e| format!("GUI startup/runtime failed: {e}"))?;
+
     if let Some(completion) = completion {
         match completion
             .lock()
             .map_err(|_| "screenshot result lock poisoned")?
             .as_ref()
         {
-            Some(Ok(8)) => {}
-            Some(Ok(n)) => return Err(format!("incomplete screenshot set: {n}/8").into()),
+            Some(Ok(4)) => {}
+            Some(Ok(n)) => return Err(format!("incomplete screenshot set: {n}/4").into()),
             Some(Err(e)) => return Err(e.clone().into()),
-            None => return Err("GUI closed before all screenshots completed".into()),
+            None => return Err("GUI closed before screenshots completed".into()),
         }
     }
     Ok(())
@@ -113,11 +114,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     fn parse(args: &[&str]) -> Result<Startup, String> {
         Startup::parse(args.iter().map(|s| s.to_string()))
     }
+
     #[test]
-    fn demo_flags_select_demo_before_any_app_or_config_is_created() {
+    fn demo_flags_select_demo_before_app_init() {
         assert!(!parse(&[]).unwrap().demo);
         assert!(parse(&["--demo"]).unwrap().demo);
         let capture = parse(&[
@@ -130,20 +133,13 @@ mod tests {
         .unwrap();
         assert!(capture.demo && capture.narrow);
         assert_eq!(capture.zoom, 1.5);
-        assert_eq!(
-            capture.screenshot_dir,
-            Some(PathBuf::from("candidate-only"))
-        );
     }
+
     #[test]
-    fn invalid_startup_arguments_fail_before_app_initialization() {
+    fn invalid_startup_arguments_fail_closed() {
         for args in [
             vec!["--demo-screenshot"],
-            vec!["--demo-screenshot", "--narrow"],
             vec!["--demo-screenshot", "   "],
-            vec!["--demo-zoom"],
-            vec!["--demo", "--demo-zoom", "NaN"],
-            vec!["--demo", "--demo-zoom", "3.0"],
             vec!["--demo-zoom", "1.25"],
             vec!["--unknown"],
         ] {

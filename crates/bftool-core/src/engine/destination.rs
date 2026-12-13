@@ -9,12 +9,18 @@
 use anyhow::{bail, Context, Result};
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::Write;
+#[cfg(test)]
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+#[cfg(test)]
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+#[cfg(test)]
 use crate::reporter::ProgressHandle;
+#[cfg(test)]
 use sha2::{Digest, Sha256};
 
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
@@ -37,21 +43,17 @@ fn normal_components(path: &Path) -> Result<Vec<OsString>> {
                 // Reject Windows alternate streams/separators even on Linux, where
                 // they would otherwise become portable manifests with unsafe names.
                 let s = name.to_string_lossy();
-                if s.contains('\\') || s.contains(':') || s.contains('\0') {
+                if s.contains('\\')
+                    || s.contains(':')
+                    || s.contains('\0')
+                    || s.chars().any(|c| {
+                        (c as u32) < 0x20 || matches!(c, '<' | '>' | '"' | '|' | '?' | '*')
+                    })
+                {
                     bail!("不安全的目标路径分量：{}", path.display());
                 }
-                #[cfg(windows)]
-                {
-                    let stem = s.split('.').next().unwrap_or("").to_ascii_uppercase();
-                    let numbered_device = (stem.starts_with("COM") || stem.starts_with("LPT"))
-                        && stem.len() == 4
-                        && matches!(stem.as_bytes()[3], b'1'..=b'9');
-                    if (s.ends_with('.') || s.ends_with(' '))
-                        || matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-                        || numbered_device
-                    {
-                        bail!("目标路径含Windows设备名或别名分量：{}", path.display());
-                    }
+                if is_windows_reserved_component(&s) {
+                    bail!("目标路径含Windows设备名或别名分量：{}", path.display());
                 }
                 names.push(name.to_owned());
             }
@@ -60,6 +62,32 @@ fn normal_components(path: &Path) -> Result<Vec<OsString>> {
         }
     }
     Ok(names)
+}
+
+/// Windows 保留设备名及尾部点/空格检测（全平台强制执行，防跨平台包注入）。
+pub(crate) fn is_windows_reserved_component(s: &str) -> bool {
+    if s.is_empty() || s.ends_with('.') || s.ends_with(' ') {
+        return true;
+    }
+    let raw_stem = s.split('.').next().unwrap_or("");
+    let stem = raw_stem.trim_end_matches([' ', '.']).to_ascii_uppercase();
+    if matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) {
+        return true;
+    }
+    for prefix in ["COM", "LPT"] {
+        if let Some(rest) = stem.strip_prefix(prefix) {
+            let mut chars = rest.chars();
+            if let (Some(ch), None) = (chars.next(), chars.next()) {
+                if matches!(ch, '0'..='9' | '\u{00B9}' | '\u{00B2}' | '\u{00B3}') {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 impl SafeDir {
@@ -259,6 +287,122 @@ impl SafeDir {
         bail!("Cannot create an exclusive direct-copy temporary; unknown entries preserved")
     }
 
+    /// Open an existing ordinary regular file with zero-intrusion shared read
+    /// mode (allows concurrent reader/writer/deleter on source files while still
+    /// refusing reparse points / symlinks).
+    pub(crate) fn read_source_shared(&self, relative: &Path) -> Result<File> {
+        self.require_current_binding()?;
+        let (parent, name) = self.parent_and_name(relative, false)?;
+        platform::read_source_shared(&parent.handle, &parent.path.join(&name), &name)
+            .with_context(|| format!("安全只读打开源文件失败：{}", relative.display()))
+    }
+
+    /// Create a continuously held `.part` staging file in `self` with
+    /// `GENERIC_WRITE | DELETE | FILE_READ_ATTRIBUTES` and `FILE_SHARE_READ` so
+    /// external writers/deleters are blocked while independent read-back handles
+    /// can verify persisted bytes prior to atomic handle publication.
+    pub(crate) fn create_owned_stage_file(&self, prefix: &OsStr) -> Result<(OsString, File)> {
+        platform::require_owned_mutations()?;
+        self.require_current_binding()?;
+        for _ in 0..32 {
+            let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+            let sequence = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+            let mut name = prefix.to_os_string();
+            name.push(format!(
+                ".{}.{}.{}.part",
+                std::process::id(),
+                stamp,
+                sequence
+            ));
+            match platform::create_owned_stage_file(&self.handle, &self.path.join(&name), &name) {
+                Ok(file) => return Ok((name, file)),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error).context("安全创建暂存 .part 文件失败"),
+            }
+        }
+        bail!("无法分配唯一 .part 暂存文件名，拒绝复用未知条目")
+    }
+
+    /// Open an independent read-only handle on a staged `.part` file held by the
+    /// current process, verifying non-reparse ordinary file type and exact object
+    /// identity equality. When `no_buffering` is true on Windows, attempts
+    /// `FILE_FLAG_NO_BUFFERING` to bypass OS page cache and verify physical media.
+    pub(crate) fn open_stage_readback(
+        &self,
+        name: &OsStr,
+        expected_id: &str,
+        no_buffering: bool,
+    ) -> Result<(File, bool)> {
+        self.require_current_binding()?;
+        let full = self.path.join(name);
+        let (file, unbuffered) =
+            platform::open_stage_readback(&self.handle, &full, name, no_buffering)
+                .with_context(|| format!("独立回读打开暂存文件失败：{}", full.display()))?;
+        let actual_id = file_identity(&file)?;
+        if actual_id != expected_id {
+            bail!(
+                "独立回读对象身份不一致（预期 {}，实际 {}），拒绝发布",
+                expected_id,
+                actual_id
+            );
+        }
+        self.require_current_binding()?;
+        Ok((file, unbuffered))
+    }
+
+    /// Atomically publish a continuously held `.part` handle into `target_dir`
+    /// under `target_name` with kernel-enforced `ReplaceIfExists = 0`.
+    /// Returns raw `io::Result<()>` so callers can distinguish `AlreadyExists`
+    /// for bounded `KeepBoth` numbering.
+    pub(crate) fn publish_owned_stage_to(
+        &self,
+        stage_file: &File,
+        target_dir: &Self,
+        target_name: &OsStr,
+    ) -> std::io::Result<()> {
+        if let Err(err) = self.require_current_binding() {
+            return Err(std::io::Error::other(err.to_string()));
+        }
+        if let Err(err) = target_dir.require_current_binding() {
+            return Err(std::io::Error::other(err.to_string()));
+        }
+        platform::publish_owned_file(
+            stage_file,
+            &target_dir.handle,
+            &target_dir.path,
+            target_name,
+        )?;
+        platform::sync_dir(&self.handle)?;
+        platform::sync_dir(&target_dir.handle)?;
+        Ok(())
+    }
+
+    /// Atomically mark a continuously held `.part` handle for deletion on close
+    /// (POSIX immediate unlink semantics via `FileDispositionInfoEx` when supported).
+    pub(crate) fn discard_owned_stage_file(stage_file: &File) -> std::io::Result<()> {
+        platform::discard_owned_file(stage_file)
+    }
+
+    /// Remove an empty child directory (best-effort cleanup of empty `stage/`).
+    pub(crate) fn remove_empty_child_dir(&self, name: &OsStr) -> Result<()> {
+        self.require_current_binding()?;
+        let child = self.open_existing_dir(Path::new(name))?;
+        if !child.list_entries()?.is_empty() {
+            bail!("目录非空，拒绝清理：{}", name.to_string_lossy());
+        }
+        drop(child);
+        let full = self.path.join(name);
+        std::fs::remove_dir(&full)
+            .with_context(|| format!("清理空暂存目录失败：{}", full.display()))?;
+        Ok(())
+    }
+
+    /// Access the held Windows directory handle for direct kernel volume queries.
+    #[cfg(windows)]
+    pub(crate) fn dir_handle(&self) -> Option<&File> {
+        self.handle.leaf_handle()
+    }
+
     pub(crate) fn read_regular(&self, relative: &Path) -> Result<File> {
         self.require_current_binding()?;
         let (parent, name) = self.parent_and_name(relative, false)?;
@@ -268,6 +412,7 @@ impl SafeDir {
 
     /// Keep an ordinary source object's identity alive without locking out user
     /// edits or deletion. This attributes-only handle is not a source I/O handle.
+    #[cfg(test)]
     pub(crate) fn hold_file_identity(&self, relative: &Path) -> Result<File> {
         self.require_current_binding()?;
         let (parent, name) = self.parent_and_name(relative, false)?;
@@ -276,6 +421,8 @@ impl SafeDir {
         Ok(file)
     }
 
+    #[cfg(test)]
+    #[allow(dead_code)]
     pub(crate) fn append_synced(&self, relative: &Path, bytes: &[u8]) -> Result<()> {
         self.require_current_binding()?;
         let (parent, name) = self.parent_and_name(relative, false)?;
@@ -290,6 +437,7 @@ impl SafeDir {
         self.write_atomic_mode(relative, bytes, false)
     }
 
+    #[cfg(test)]
     pub(crate) fn write_atomic_new(&self, relative: &Path, bytes: &[u8]) -> Result<()> {
         self.write_atomic_mode(relative, bytes, true)
     }
@@ -366,6 +514,7 @@ impl SafeDir {
     }
 
     /// Publish a freshly copied payload without ever replacing an occupied name.
+    #[cfg(test)]
     pub(crate) fn copy_new(
         &self,
         src: &Path,
@@ -418,6 +567,7 @@ impl SafeDir {
 
     /// Copy only from an already no-follow-opened ordinary source handle, rewinding
     /// it to byte zero. The caller owns the progress handle's finish lifecycle.
+    #[cfg(test)]
     pub(crate) fn copy_from_handle_new(
         &self,
         source: &mut File,
@@ -490,6 +640,7 @@ impl SafeDir {
     /// handle after identity verification. Drop other handles to this payload
     /// and its descendants first; Windows denies obtaining DELETE access while
     /// existing handles omit delete sharing. Unsupported platforms fail closed.
+    #[cfg(test)]
     pub(crate) fn rename_owned_entry_to(
         &self,
         from: &Path,
@@ -536,6 +687,7 @@ impl SafeDir {
 
     /// Move an ordinary source file or directory to an unoccupied archive name.
     /// Both parents stay anchored; source links/reparse points are refused.
+    #[cfg(test)]
     pub(crate) fn rename_entry_to(&self, from: &Path, to_dir: &Self, to: &Path) -> Result<()> {
         self.require_current_binding()?;
         to_dir.require_current_binding()?;
@@ -588,6 +740,24 @@ mod platform {
     }
     pub(super) fn create_owned_file(_: &Directory, _: &Path, _: &OsStr) -> io::Result<File> {
         owned_mutation_unsupported()
+    }
+    pub(super) fn create_owned_stage_file(_: &Directory, _: &Path, _: &OsStr) -> io::Result<File> {
+        owned_mutation_unsupported()
+    }
+    pub(super) fn open_stage_readback(
+        _: &Directory,
+        _: &Path,
+        _: &OsStr,
+        _: bool,
+    ) -> io::Result<(File, bool)> {
+        owned_mutation_unsupported()
+    }
+    pub(super) fn read_source_shared(
+        parent: &Directory,
+        path: &Path,
+        name: &OsStr,
+    ) -> io::Result<File> {
+        read_file(parent, path, name)
     }
     pub(super) fn open_owned_entry(_: &Directory, _: &Path, _: &OsStr) -> io::Result<File> {
         owned_mutation_unsupported()
@@ -879,17 +1049,40 @@ mod platform {
     use std::os::windows::io::AsRawHandle;
     use std::sync::Arc;
 
+    const FILE_LIST_DIRECTORY: u32 = 0x0001;
     const FILE_READ_ATTRIBUTES: u32 = 0x80;
     const FILE_SHARE_READ: u32 = 1;
+    const FILE_SHARE_WRITE: u32 = 2;
+    const FILE_SHARE_DELETE: u32 = 4;
     const DELETE: u32 = 0x0001_0000;
     const GENERIC_WRITE: u32 = 0x4000_0000;
     const FILE_RENAME_INFO: i32 = 3;
     const FILE_DISPOSITION_INFO: i32 = 4;
+    const FILE_ID_INFO_CLASS: i32 = 18;
+    const FILE_DISPOSITION_INFO_EX: i32 = 21;
+    const FILE_DISPOSITION_DELETE: u32 = 0x0000_0001;
+    const FILE_DISPOSITION_POSIX_SEMANTICS: u32 = 0x0000_0002;
     const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
     const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const FILE_FLAG_SEQUENTIAL_SCAN: u32 = 0x0800_0000;
+    const FILE_FLAG_NO_BUFFERING: u32 = 0x2000_0000;
     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
     pub(super) struct Directory {
         held: Vec<Arc<File>>,
+    }
+    impl Directory {
+        pub(super) fn leaf_handle(&self) -> Option<&File> {
+            self.held.last().map(|arc| arc.as_ref())
+        }
+    }
+    #[repr(C)]
+    struct FileIdInfo {
+        volume_serial_number: u64,
+        file_id: [u8; 16],
+    }
+    #[repr(C)]
+    struct FileDispositionInfoEx {
+        flags: u32,
     }
     #[repr(C)]
     struct ByHandleFileInformation {
@@ -934,9 +1127,12 @@ mod platform {
         Ok(())
     }
     fn open_directory(path: &Path) -> io::Result<File> {
+        // Request FILE_LIST_DIRECTORY (non-metadata access) with FILE_SHARE_READ | FILE_SHARE_WRITE
+        // (omitting FILE_SHARE_DELETE) so Windows NTFS genuinely enforces sharing and blocks
+        // concurrent rename/Junction substitution of held directories while still allowing child writes.
         let file = std::fs::OpenOptions::new()
-            .access_mode(FILE_READ_ATTRIBUTES)
-            .share_mode(FILE_SHARE_READ)
+            .access_mode(FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
             .open(path)?;
         ordinary(&file, true)?;
@@ -951,6 +1147,29 @@ mod platform {
         path.to_path_buf()
     }
     pub(super) fn file_identity(file: &File) -> io::Result<String> {
+        let mut id_info = std::mem::MaybeUninit::<FileIdInfo>::uninit();
+        // Prefer 128-bit FILE_ID_INFO (supports both NTFS and ReFS without 64-bit truncation).
+        if unsafe {
+            GetFileInformationByHandleEx(
+                file.as_raw_handle(),
+                FILE_ID_INFO_CLASS,
+                id_info.as_mut_ptr().cast(),
+                std::mem::size_of::<FileIdInfo>() as u32,
+            )
+        } != 0
+        {
+            let info = unsafe { id_info.assume_init() };
+            let mut hex = String::with_capacity(32);
+            for b in info.file_id {
+                use std::fmt::Write as _;
+                let _ = write!(&mut hex, "{b:02X}");
+            }
+            return Ok(format!(
+                "windows128:{:016X}:{}",
+                info.volume_serial_number, hex
+            ));
+        }
+
         let mut information = std::mem::MaybeUninit::<ByHandleFileInformation>::uninit();
         // SAFETY: File owns a live Windows handle; the repr(C) output buffer has
         // BY_HANDLE_FILE_INFORMATION's DWORD/FILETIME layout and size. The API
@@ -1029,6 +1248,64 @@ mod platform {
         ordinary(&file, false)?;
         Ok(file)
     }
+    pub(super) fn create_owned_stage_file(
+        _parent: &Directory,
+        path: &Path,
+        _name: &OsStr,
+    ) -> io::Result<File> {
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .access_mode(GENERIC_WRITE | DELETE | FILE_READ_ATTRIBUTES)
+            .create_new(true)
+            .share_mode(FILE_SHARE_READ)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_SEQUENTIAL_SCAN)
+            .open(path)?;
+        ordinary(&file, false)?;
+        Ok(file)
+    }
+    pub(super) fn open_stage_readback(
+        _parent: &Directory,
+        path: &Path,
+        _name: &OsStr,
+        no_buffering: bool,
+    ) -> io::Result<(File, bool)> {
+        if no_buffering {
+            let res = std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+                .custom_flags(
+                    FILE_FLAG_OPEN_REPARSE_POINT
+                        | FILE_FLAG_NO_BUFFERING
+                        | FILE_FLAG_SEQUENTIAL_SCAN,
+                )
+                .open(path);
+            if let Ok(file) = res {
+                ordinary(&file, false)?;
+                return Ok((file, true));
+            }
+        }
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_SEQUENTIAL_SCAN)
+            .open(path)?;
+        ordinary(&file, false)?;
+        Ok((file, false))
+    }
+    pub(super) fn read_source_shared(
+        _parent: &Directory,
+        path: &Path,
+        _name: &OsStr,
+    ) -> io::Result<File> {
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_SEQUENTIAL_SCAN)
+            .open(path)?;
+        ordinary(&file, false)?;
+        Ok(file)
+    }
+    #[cfg(test)]
     pub(super) fn open_owned_entry(
         _parent: &Directory,
         path: &Path,
@@ -1115,6 +1392,20 @@ mod platform {
         Ok(())
     }
     pub(super) fn discard_owned_file(file: &File) -> io::Result<()> {
+        let mut ex = FileDispositionInfoEx {
+            flags: FILE_DISPOSITION_DELETE | FILE_DISPOSITION_POSIX_SEMANTICS,
+        };
+        if unsafe {
+            SetFileInformationByHandle(
+                file.as_raw_handle(),
+                FILE_DISPOSITION_INFO_EX,
+                (&mut ex as *mut FileDispositionInfoEx).cast(),
+                std::mem::size_of::<FileDispositionInfoEx>() as u32,
+            )
+        } != 0
+        {
+            return Ok(());
+        }
         let mut information = FileDispositionInfo { delete_file: 1 };
         // SAFETY: File owns a live DELETE-capable handle; the one-byte repr(C)
         // FILE_DISPOSITION_INFO marks that held object for deletion on close.
@@ -1152,6 +1443,7 @@ mod platform {
         ordinary(&file, false)?;
         Ok(file)
     }
+    #[cfg(test)]
     pub(super) fn hold_identity_file(
         _parent: &Directory,
         path: &Path,
@@ -1165,6 +1457,8 @@ mod platform {
         ordinary(&file, false)?;
         Ok(file)
     }
+    #[cfg(test)]
+    #[allow(dead_code)]
     pub(super) fn append_file(_parent: &Directory, path: &Path, _name: &OsStr) -> io::Result<File> {
         let file = std::fs::OpenOptions::new()
             .append(true)
@@ -1175,6 +1469,7 @@ mod platform {
         ordinary(&file, false)?;
         Ok(file)
     }
+    #[cfg(test)]
     pub(super) fn require_entry(_parent: &Directory, path: &Path, _name: &OsStr) -> io::Result<()> {
         let file = std::fs::OpenOptions::new()
             .access_mode(FILE_READ_ATTRIBUTES)
@@ -1218,6 +1513,12 @@ mod platform {
         fn GetFileInformationByHandle(
             file: *mut std::ffi::c_void,
             information: *mut ByHandleFileInformation,
+        ) -> i32;
+        fn GetFileInformationByHandleEx(
+            file: *mut std::ffi::c_void,
+            information_class: i32,
+            information: *mut std::ffi::c_void,
+            buffer_size: u32,
         ) -> i32;
         fn MoveFileW(from: *const u16, to: *const u16) -> i32;
     }
@@ -1295,6 +1596,20 @@ mod platform {
     }
     pub(super) fn create_owned_file(_: &Directory, _: &Path, _: &OsStr) -> io::Result<File> {
         owned_mutation_unsupported()
+    }
+    pub(super) fn create_owned_stage_file(_: &Directory, _: &Path, _: &OsStr) -> io::Result<File> {
+        owned_mutation_unsupported()
+    }
+    pub(super) fn open_stage_readback(
+        _: &Directory,
+        _: &Path,
+        _: &OsStr,
+        _: bool,
+    ) -> io::Result<(File, bool)> {
+        owned_mutation_unsupported()
+    }
+    pub(super) fn read_source_shared(_: &Directory, _: &Path, _: &OsStr) -> io::Result<File> {
+        unsupported()
     }
     pub(super) fn open_owned_entry(_: &Directory, _: &Path, _: &OsStr) -> io::Result<File> {
         owned_mutation_unsupported()

@@ -25,6 +25,32 @@ pub struct BackgroundTask<T> {
 }
 
 impl<T: Send + 'static> BackgroundTask<T> {
+    /// 起一个后台线程跑 `f`（接收共享 `Arc<AtomicBool>` 取消标志，供 `bftool-core` 流式管线使用）。
+    pub fn spawn_arc<F>(f: F) -> Self
+    where
+        F: FnOnce(Arc<AtomicBool>) -> anyhow::Result<T> + Send + 'static,
+    {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let result = Arc::new(Mutex::new(None));
+        let cancel_t = Arc::clone(&cancel);
+        let result_t = Arc::clone(&result);
+        let handle = std::thread::spawn(move || {
+            let outcome = match f(cancel_t) {
+                Ok(v) => TaskOutcome::Done(v),
+                Err(e) => TaskOutcome::Failed(format!("{:#}", e)),
+            };
+            if let Ok(mut slot) = result_t.lock() {
+                *slot = Some(outcome);
+            }
+        });
+        Self {
+            cancel,
+            handle: Some(handle),
+            result,
+            detach_on_drop: false,
+        }
+    }
+
     /// 起一个后台线程跑 `f`(`f` 收到 cancel 标志,可在项目边界检查)。
     pub fn spawn<F>(f: F) -> Self
     where
@@ -61,14 +87,14 @@ impl<T: Send + 'static> BackgroundTask<T> {
         self
     }
 
-    /// 请求取消(置位标志;core 在项目边界读到后安全收尾)。
+    /// 请求取消(置位标志;core 在分块与项目边界读到后安全收尾)。
     pub fn request_cancel(&self) {
-        self.cancel.store(true, Ordering::Relaxed);
+        self.cancel.store(true, Ordering::Release);
     }
 
     /// 是否已请求取消(UI 据此把「取消」按钮置灰为"取消中…")。
     pub fn cancel_requested(&self) -> bool {
-        self.cancel.load(Ordering::Relaxed)
+        self.cancel.load(Ordering::Acquire)
     }
 
     /// 线程是否已结束(UI 每帧轮询;true 后可 take_outcome)。
@@ -104,7 +130,7 @@ impl<T: Send + 'static> BackgroundTask<T> {
 impl<T> Drop for BackgroundTask<T> {
     fn drop(&mut self) {
         self.cancel
-            .store(true, std::sync::atomic::Ordering::Relaxed);
+            .store(true, std::sync::atomic::Ordering::Release);
         if let Some(h) = self.handle.take() {
             if !self.detach_on_drop {
                 let _ = h.join();

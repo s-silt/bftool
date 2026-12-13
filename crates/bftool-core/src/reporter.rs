@@ -1,50 +1,93 @@
-//! 与界面解耦的报告接口。
+//! 与界面解耦的报告与实时进度接口。
 //!
-//! 设计目标：
-//! - `bftool-core` 永远不直接 `println!`。所有面向用户的输出都通过 [`Reporter`]。
-//! - CLI 端实现一个把调用渲染成短前缀标记（`[i]`/`[✓]`/`[!]`/`[x]`/`[>]`）+ indicatif 进度条的 reporter；
-//!   未来 GUI 端实现自己的 reporter，把事件推到 channel 或更新 UI 状态。
-//! - 进度条用 [`ProgressHandle`] 抽象，避免 core 依赖 indicatif。
-//!
-//! 这是 Batch 1b 的接口；下一批（5）会把追加索引等离散动作也变成结构化事件。
+//! `bftool-core` 永远不直接 `println!`；所有日志与结构化压缩/校验/还原进度通过
+//! [`Reporter`] 通知调用方（CLI / GUI）。
 
-/// 日志级别。CLI 渲染时用不同短前缀标记（`[i]`/`[✓]`/`[!]`/`[x]`/`[>]`）；GUI 可按级别分色或选择是否声音提示。
+/// 日志级别。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum LogLevel {
-    /// 普通信息（"开始处理…"、"复制完成"）
     Info,
-    /// 成功（"✓ 归档成功"）
     Ok,
-    /// 警告（"未稳定，跳过"、"目标多余文件"）
     Warn,
-    /// 错误（"校验失败"、"未发现备份盘"）
     Error,
-    /// 用户需要看见、可能需要行动的高亮提示（"封盘"、"事务残留"）
     Action,
 }
 
-/// 进度条句柄。引擎在长任务开始时拿一个，过程中 `inc`，结束时 `finish`（或 drop）。
-///
-/// CLI 端可以包装 indicatif::ProgressBar；GUI 端可以把进度推到状态管理。
-/// 测试场景下用 [`NoopReporter`] 返回的句柄什么也不做。
+/// 压缩备份 / 校验 / 还原的实时执行阶段。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ArchivePhase {
+    Scanning,
+    Packing,
+    VerifyingStage,
+    Publishing,
+    VerifyingArchive,
+    Restoring,
+    Completed,
+    Cancelled,
+}
+
+impl ArchivePhase {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Scanning => "扫描中",
+            Self::Packing => "压缩写入中",
+            Self::VerifyingStage => "落盘回读校验中",
+            Self::Publishing => "原子发布中",
+            Self::VerifyingArchive => "完整性校验中",
+            Self::Restoring => "安全还原中",
+            Self::Completed => "已完成",
+            Self::Cancelled => "已安全取消",
+        }
+    }
+}
+
+/// 供 GUI / CLI 实时渲染的结构化压缩进度快照。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArchiveProgressSnapshot {
+    pub phase: ArchivePhase,
+    pub current_file: String,
+    pub files_done: u64,
+    pub files_total: u64,
+    pub source_bytes_read: u64,
+    pub source_bytes_total: u64,
+    pub archive_bytes_written: u64,
+}
+
+impl Default for ArchiveProgressSnapshot {
+    fn default() -> Self {
+        Self {
+            phase: ArchivePhase::Scanning,
+            current_file: String::new(),
+            files_done: 0,
+            files_total: 0,
+            source_bytes_read: 0,
+            source_bytes_total: 0,
+            archive_bytes_written: 0,
+        }
+    }
+}
+
+impl ArchiveProgressSnapshot {
+    /// 实时压缩后体积占比（0.0..=2.0+）；已读源字节为 0 时返回 `None`。
+    pub fn compression_ratio(&self) -> Option<f64> {
+        if self.source_bytes_read == 0 {
+            None
+        } else {
+            Some(self.archive_bytes_written as f64 / self.source_bytes_read as f64)
+        }
+    }
+}
+
+/// 字节量进度句柄。
 pub trait ProgressHandle: Send {
     fn inc(&mut self, delta: u64);
     fn finish(&mut self);
 }
 
-/// 报告接口。引擎所有面向用户的输出都从这里走。
-///
-/// 设计成 object-safe（用 `&dyn Reporter` 传递），代码侵入最小。
+/// 报告接口（CLI 与 GUI 各自实现）。
 pub trait Reporter: Send + Sync {
-    /// 写一条日志。CLI 端按级别用 emoji 前缀打到 stdout/stderr，GUI 端推到事件流。
     fn log(&self, level: LogLevel, msg: &str);
 
-    /// 开一个字节量进度条。`total = 0` 表示总量未知（CLI 端可以转 spinner）。
-    ///
-    /// 不需要进度条的实现（如测试用的 noop）可以返回一个什么都不做的句柄。
-    fn progress_bytes(&self, label: &str, total: u64) -> Box<dyn ProgressHandle>;
-
-    // 便利方法 —— 让调用点保持 `reporter.info("...")` 这种顺手的写法。
     fn info(&self, msg: &str) {
         self.log(LogLevel::Info, msg);
     }
@@ -60,20 +103,25 @@ pub trait Reporter: Send + Sync {
     fn action(&self, msg: &str) {
         self.log(LogLevel::Action, msg);
     }
+
+    fn progress_bytes(&self, label: &str, total: u64) -> Box<dyn ProgressHandle>;
+
+    /// 结构化阶段与实时压缩进度回调（默认空实现）。
+    fn on_archive_progress(&self, _snapshot: &ArchiveProgressSnapshot) {}
 }
 
-/// 什么都不做的 Reporter。给单元测试、或库的非 CLI 调用者用。
+/// 静默 Reporter（用于测试与无界面后台调用）。
 pub struct NoopReporter;
+
+struct NoopProgress;
+impl ProgressHandle for NoopProgress {
+    fn inc(&mut self, _delta: u64) {}
+    fn finish(&mut self) {}
+}
 
 impl Reporter for NoopReporter {
     fn log(&self, _level: LogLevel, _msg: &str) {}
     fn progress_bytes(&self, _label: &str, _total: u64) -> Box<dyn ProgressHandle> {
         Box::new(NoopProgress)
     }
-}
-
-struct NoopProgress;
-impl ProgressHandle for NoopProgress {
-    fn inc(&mut self, _delta: u64) {}
-    fn finish(&mut self) {}
 }

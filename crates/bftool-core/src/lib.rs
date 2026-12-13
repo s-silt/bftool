@@ -1,24 +1,18 @@
-//! bftool-core —— 归档备份工具核心引擎。
+//! `bftool-core` —— 纯 Rust 跨盘原子压缩备份引擎。
 //!
-//! 本 crate 提供与界面无关的纯业务逻辑：
-//! - [`config`]：配置加载（TOML + 默认）
-//! - [`domain`] / [`channel`] / [`pool`]：盘与介质抽象（P1）
-//! - [`pipeline`]：操作阶段 + archive 切片（P1）
-//! - [`service`]：统一 `run(OperationRequest)`（P1）
-//! - [`engine`]：既有引擎（facade / 尚未迁完的模块）
-//! - [`observe`]：结构化事件（hint/deny）
-//! - [`reporter`]：与界面解耦的输出接口（CLI / GUI 各自实现）
-//!
-//! `bftool-core` 自身**不**做任何 `println!`，所有面向用户的输出都通过
-//! [`reporter::Reporter`]。调用方（bftool-cli、bftool-gui）传一个 reporter
-//! 实例即可。
+//! 模块分工：
+//! - [`archive_backup`]：v2 跨盘压缩备份、独立回读校验、原子发布、Fast/Deep 校验、安全还原与历史管理
+//! - [`volume`]：Windows 内核物理卷身份识别与跨盘/父子嵌套防线
+//! - [`filter`]：文件夹独立递归开关与严格后缀筛选规则
+//! - [`bandizip`]：Bandizip 可选检测、快捷打开与 `bz.exe t` 外部交叉验包
+//! - [`config`]：v2 配置文件加载与保存
+//! - [`reporter`]：界面无关日志与结构化实时压缩进度上报
+//! - [`engine`]：`SafeDir` 句柄级安全原语与原子落盘写入
 
-pub mod channel;
+pub mod archive_backup;
+pub mod bandizip;
 pub mod config;
-pub mod domain;
 pub mod engine;
-pub mod observe;
-pub mod pipeline;
-pub mod pool;
+pub mod filter;
 pub mod reporter;
-pub mod service;
+pub mod volume;
