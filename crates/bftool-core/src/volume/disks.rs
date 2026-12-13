@@ -27,7 +27,8 @@ fn disks(data: &[u8]) -> io::Result<BTreeSet<u32>> {
         return Err(ErrorKind::InvalidData.into());
     }
     let mut ids = BTreeSet::new();
-    for extent in data[HEADER..].chunks_exact(STRIDE) {
+    let (extents, _) = data[HEADER..].as_chunks::<STRIDE>();
+    for extent in extents {
         let id = word(extent, 0)?;
         let start = i64::from_le_bytes(extent[8..16].try_into().unwrap());
         let len = i64::from_le_bytes(extent[16..24].try_into().unwrap());
@@ -207,7 +208,8 @@ mod tests {
     fn reply(ids: &[u32]) -> Vec<u8> {
         let mut v = vec![0; HEADER + STRIDE * ids.len()];
         v[..4].copy_from_slice(&(ids.len() as u32).to_le_bytes());
-        for (e, id) in v[HEADER..].chunks_exact_mut(STRIDE).zip(ids) {
+        let (extents, _) = v[HEADER..].as_chunks_mut::<STRIDE>();
+        for (e, id) in extents.iter_mut().zip(ids) {
             e[..4].copy_from_slice(&id.to_le_bytes());
             e[16..].copy_from_slice(&4096i64.to_le_bytes());
         }
