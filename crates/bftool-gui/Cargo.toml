@@ -1,31 +1,27 @@
 [package]
-name = "bftool-gui"
-version.workspace = true
-edition.workspace = true
-# image 0.25.10 in Cargo.lock requires Rust 1.88.0.
-rust-version = "1.88"
-license.workspace = true
-repository.workspace = true
-authors.workspace = true
-description = "归档备份工具(bftool)桌面版 —— SSD→机械盘 SHA256 三重校验归档,新手友好 GUI"
-build = "build.rs"
+name                   = "bftool-gui"
+version.workspace      = true
+edition.workspace      = true
+rust-version.workspace = true
+license.workspace      = true
+repository.workspace   = true
+authors.workspace      = true
+description            = "bftool 纯 Rust 原生桌面版 —— Bandizip 友好型跨盘压缩原子备份 GUI"
+build                  = "build.rs"
 
 [[bin]]
 name = "bftool-gui"
 path = "src/main.rs"
 
 [dependencies]
-bftool-core = { path = "../bftool-core" }
+bftool-core      = { path = "../bftool-core" }
 eframe.workspace = true
 anyhow.workspace = true
+chrono.workspace = true
 # 校验 CJK 字体能否解析 + 是否含中文字形(避免把坏字体喂给 egui 触发 panic / tofu)。
-ab_glyph = "0.2"
-# 原生文件/目录选择对话框(设置页选目录、复查页选文件夹/文件)。Windows 用系统 COM 对话框;
-# 关默认特性以免拉入 Linux GTK 依赖(本项目只构建 Windows 目标)。
-rfd = { version = "0.15", default-features = false }
-sysinfo.workspace = true
-walkdir.workspace = true
+ab_glyph         = "0.2"
+# 原生文件/目录选择对话框(Windows 系统 COM 对话框；关闭默认特性避免拉入 Linux GTK 依赖)。
+rfd              = { version = "0.15", default-features = false }
 
-# 仅 Windows 构建:给 exe 嵌入图标 + 版本/产品信息(调 MSVC rc.exe)。
 [target.'cfg(windows)'.build-dependencies]
 winresource = "0.1"

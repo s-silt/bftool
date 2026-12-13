@@ -15,6 +15,36 @@ pub fn fmt_gb(bytes: u64) -> String {
     format!("{:.1} GB", bytes as f64 / 1024.0 / 1024.0 / 1024.0)
 }
 
+/// 字节 → 自适应可读单位（B / KiB / MiB / GiB）。
+pub fn fmt_bytes(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = KIB * 1024.0;
+    const GIB: f64 = MIB * 1024.0;
+    let b = bytes as f64;
+    if b >= GIB {
+        format!("{:.2} GiB", b / GIB)
+    } else if b >= MIB {
+        format!("{:.2} MiB", b / MIB)
+    } else if b >= KIB {
+        format!("{:.1} KiB", b / KIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+/// 实时压缩比文案（压缩包体积 / 源原始体积）。
+pub fn fmt_compression_ratio(archive_bytes: u64, raw_bytes: u64) -> String {
+    if raw_bytes == 0 {
+        return "—".to_string();
+    }
+    let ratio = archive_bytes as f64 / raw_bytes as f64 * 100.0;
+    if ratio <= 100.0 {
+        format!("{ratio:.1}%（节省 {:.1}%）", 100.0 - ratio)
+    } else {
+        format!("{ratio:.1}%")
+    }
+}
+
 /// 配置来源 → 一句话文案(仪表盘 / 设置页共用)。
 pub fn source_hint(src: &ConfigSource) -> String {
     match src {

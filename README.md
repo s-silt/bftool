@@ -1,61 +1,91 @@
-# bftool 文件备份
+# bftool v2 — 纯 Rust 原生跨盘压缩原子备份工具
 
-选择 SSD 上的文件或文件夹，复制到自己选择的普通目标目录。正式备份始终保留源文件，强制 SHA-256 校验；不要求初始化、格式化、登记磁盘或配置三个旧归档根目录。
+`bftool` v2 采用 **Single-Stack Pure Rust** 架构（无 WebView2、无 Node.js、无外部动态链接库依赖），提供 Windows 原生单文件 GUI (`bftool-gui.exe`) 与 CLI (`bftool.exe`)，专注于「**源文件 100% 只读保留 + Bandizip 友好型压缩打包 + 强制跨盘原子备份**」。
 
-本目录是 Windows 普通目录复制候选源码；发行资产仅提供 Windows x64 GUI。旧版本二进制及历史验收结果不能代表此候选。
+详细协议与安全不变量见 [CORE_ARCHIVE_BACKUP_V2_SPEC.md](docs/CORE_ARCHIVE_BACKUP_V2_SPEC.md)。
 
-## 使用 GUI
+---
 
-1. 启动 `bftool-gui.exe`，默认进入“备份”。添加文件或文件夹，选择普通目标目录。目标目录可以已有其他内容。
-   每个新添加的文件夹默认只备份当前层普通文件，不进入子文件夹。需要递归时，明确勾选该来源的“包含子文件夹”。可启用后缀筛选并选择或输入多个后缀，例如 `tar, zip`，另有“无后缀文件”选项；清空筛选恢复当前范围内的所有文件。筛选大小写不敏感，`.JPG` 与 `jpg` 相同。按最后一段后缀判断，`a.tar.gz` 属于 `gz`，不属于 `tar`。显式添加的单个文件不受文件夹筛选影响。
-2. 生成预览计划，核对源、目标、内容数量与名称冲突。预览只读；修改选择后必须重新生成计划。
-3. 正式开始复制。重名默认保留两份，使用计划中可见的新名称；晚到冲突会停止并要求重新规划，不覆盖未知内容。
-4. 完成后在“校验”中对所选目标目录重新校验，在“任务与记录”中读取持久化历史。只有确认发布并完成校验的批次才计为成功。
-5. 未完成任务可复查后按文件重试；恢复先核对源、目标身份、清单、文件哈希及检查点。没有逐字节续传保证，未知残留会保留并拒绝自动采用。
+## 核心特性
 
-主窗口提供备份、记录、校验和设置。Live 主窗口不开放旧的源移动归档、磁盘管理、初始化或监听执行页面。普通文件备份不扫描所有卷。设置页中的旧归档配置仅供兼容命令行工作流使用，不是文件备份的前置步骤。
+1. **纯 Rust 静态单文件架构**
+   - 统一收敛为单工作区三箱体：`crates/bftool-core`（核心引擎）、`crates/bftool-gui`（`eframe/egui` 原生桌面 GUI）、`crates/bftool-cli`（命令行工具），单一根 `Cargo.lock`。
+   - Windows x64 Release 启用 `+crt-static` 与静态 Zstandard，零 `zstd.dll` / `vcruntime140.dll` / `WebView2Loader.dll` 外部运行库依赖。
 
-选择、预览、执行、校验和历史读取遵循全局任务忙状态。修改后缀筛选、无后缀文件选项或递归范围会使旧预览失效，必须重新生成计划；规则随实际计划保存，执行与恢复不会扩大到未选文件。筛选后没有匹配文件会显示 0 项并阻止开始，不计为成功备份。取消会请求工作线程安全停止；窗口关闭时等待工作线程退出。Live 多源进度显示当前源的字节进度，最终整批成功数以已发布结果为准。改变目标会清除旧校验报告；结果只属于其实际校验目标和请求。
+2. **Bandizip 友好型压缩包与离线自证**
+   - **默认 `.zip`（Bandizip 双击秒开目录树）**：流式标准 ZIP，强制 UTF-8 文件名编码（GP Bit 11，彻底杜绝中文乱码）与 Zip64 扩展（突破 4 GiB / 65,535 条目限制）；默认 `Deflate`，可选 `Store` 或 `Zstd`。
+   - **Smart Store Bypass（智能免二次压缩）**：对 `.zip/.7z/.rar/.zst/.gz/.xz/.mp4/.mkv/.jpg/.png/.webp/.pdf` 等高熵已压缩后缀按条目自动直通 `Store` 写入，不浪费 CPU 且保持中央目录完整。
+   - **可选 `.tar.zst`**：PAX UTF-8 TAR + 多线程 Zstandard（`zstdmt`）+ 帧级 XXH64 校验，适合海量碎文件高压缩归档。
+   - **包内自包含清单 `.bftool-manifest.json`**：自动写入压缩包根目录，记录所有源文件的相对路径、原始字节数、修改时间与原始 SHA-256；用 Bandizip 打开压缩包即可查看，脱离备份软件亦可离线自证。
+   - **可选 Bandizip 联动（零强依赖）**：本机检测到 `Bandizip.exe` / `bz.exe` 时，GUI 额外展示「用 Bandizip 打开查看」快捷按钮与可选 `bz.exe t` 外部交叉验包；未安装时全部功能仍由纯 Rust 内核独立完成。
 
-## 存储与恢复边界
+3. **硬性安全红线**
+   - **源文件 100% 只读保留**：全程只读打开源文件，绝不移动或删除源文件；通过 `SafeDir` 句柄遍历拦截符号链接、NTFS Junction、祖先挂载点及云端占位重解析点（如未固定到本地的 OneDrive 按需文件，需先设为“始终保留在此设备上”），并在打包前后核对文件身份（`FILE_ID_INFO`）与大小/修改时间漂移。
+   - **强制跨盘物理隔离（Cross-Volume Guard）**：基于 Windows `VOLUME_NAME_GUID`（主）与卷序列号/盘符兜底校验源与目标盘，默认严禁同盘备份，且始终按句柄身份无条件拦截父子目录嵌套。跨盘目标请直接使用独立盘符路径（如 `D:\`、`E:\`）。
+   - **单遍流式双哈希 + 目标盘顺序写入 + 常数载荷内存**：不在源盘生成任何临时压缩包；采用固定分块流（`1 MiB` 读 / `2 MiB` 写缓冲，载荷内存 $O(1)$；清单与中央目录元数据随文件数 $O(N)$ 增长，单包清单安全上限 `512 MiB` 并在规划期提前预检）同步计算各源文件原始 SHA-256 与外层压缩包 SHA-256，顺序写入目标盘 `.bftool-backup/jobs/<job_id>/stage/<name>.part`。
+   - **安全取消零残留与强杀自愈**：全链路高频检查 `&AtomicBool` 取消标志（支持 GUI「安全取消」与 CLI `Ctrl+C`），取消时通过 `FileDispositionInfoEx` 句柄级 POSIX 删除立即销毁受管 `.part`；若进程被外部强杀或突发断电，孤儿 `.part` 将在下一次执行 `pack` / `history` / `verify` 时自动安全回收并落盘 `Interrupted` / 恢复 `Completed` 收据。
+   - **强制独立回读校验 + 句柄级 `no-replace` 原子发布**：`.part` 落盘 `sync_all()` 后先持久化 `staged.json` 崩溃恢复锚点，再通过独立只读句柄（`FILE_FLAG_NO_BUFFERING` 绕过页缓存）回读校验外层 SHA-256 及压缩包结构/清单完整性；通过后由持有句柄执行 `FileRenameInfo(ReplaceIfExists=0)` 原子发布（同名冲突自动按格式后缀执行 `KeepBoth` 编号），最后原子落盘 `Completed` 收据。
+   - **双重纯 Rust 校验与防 Zip Slip 安全还原**：支持 `Fast`（外层 SHA-256 + 中央目录/清单）与 `Deep`（纯 Rust 流式全量解压重算每个文件原始 SHA-256，不落盘）；`restore` 通过 `SafeDir` 严格拦截 `..` / 绝对路径 / 反斜杠 / ADS / Windows 保留设备名 / 符号链接 / 解压炸弹，并以 `KeepBoth` 原子落盘且逐文件二次回读复验 SHA-256。
 
-正式开始时，在所选目标的 `.bftool-backup` 下自动建立归属元数据。初始 `journal.json` 保持不可变，后续使用连续编号的不可变增量检查点和前项 SHA-256 链，每条记录只保存一个目录/文件收据或状态转换。所有新元数据均通过持有的临时文件对象执行 no-replace 发布；失败清理只作用于该对象。未知命名、内容、身份、断链或临时残留均导致保留并拒绝恢复。旧的可覆盖 journal 格式不自动迁移。较早直接复制任务未记录后缀和递归选项时，恢复保留其原有“递归、全部文件”范围，不套用新任务的当前层默认值；历史记录显示任务原有规则。
+---
 
-文件同步和受保护发布并不构成任意断电、热拔插或外部并发编辑下的文件系统快照。发布完成与检查点落盘之间崩溃时，根据已有证据复验；证据不足则停止，源仍保留。增量格式的元数据空间、累计元数据读取字节和文件打开次数随条目数线性增长；恢复与最终校验使用 O(n log n) 索引验证，不再重复序列化或重读完整历史。普通备份的复制和文件 SHA-256 校验循环按最多 1 MiB 分块检查取消；journal 元数据读取按 64 KiB 分块检查，任务和目录枚举逐项检查。取消可在当前文件未完成时响应，该文件可能需要重新复制；不承诺等整文件完成或固定响应时间。预览容量仅含文件内容，元数据和文件系统分配开销未知；0 字节文件也需要空间，不能把 payload 数字当作足够容量保证。
+## 桌面 GUI (`bftool-gui.exe`)
 
-## 遗留 CLI：不同语义
+四大清爽主界面：
+- **【打包备份】**：源列表（每个文件夹独立配置“包含子文件夹”与后缀筛选）、目标目录跨盘状态指示、格式/档位/算法/打包方式与实时时间戳命名预览、实时进度与压缩率面板、安全取消与 Bandizip 快捷打开。
+- **【历史与还原】**：列出目标盘所有历史备份包、原始体积、包体大小与压缩比，一键快速校验 / 深度全量解压校验 / 安全还原到目录 / 用 Bandizip 打开。
+- **【完整性校验】**：支持对整个目标盘目录或单个离线压缩包执行 Fast / Deep 纯 Rust 校验及可选 `bz.exe t` 交叉验包。
+- **【设置】**：默认跨盘备份目录、默认压缩预设、Zstd 多线程数与可选 Bandizip 路径配置。
 
-`bftool.exe archive`、`watch`、旧 `verify` 及磁盘池初始化是保留的兼容功能，不是上述 GUI 文件复制流程。旧归档依赖 `ready_root`、`archived_root`、`system_root` 和已登记备份盘；默认成功提交后会把源移到归档根目录。`--retain-source` 才选择保留源。请先读 [other.md](other.md)、[配置示例](bftool.toml.example) 与命令帮助，不能把旧 archive 命令当成普通目录 copy-only API。
+支持纯内存演示模式（绝不触碰真实卷）：
 
 ```powershell
-.\bftool.exe --help
-.\bftool.exe archive --help
+.\target\x86_64-pc-windows-msvc\release\bftool-gui.exe --demo
 ```
 
-## 构建与 Demo
+---
 
-需要 Rust/Cargo 和 Windows MSVC C++ 工具链及 Windows SDK。GUI 需要图形环境和中文字体。构建使用工作区现有锁文件；依赖缓存齐全时可添加 `--offline`。
+## 命令行 (`bftool.exe`)
 
 ```powershell
-cargo build --workspace --locked --target x86_64-pc-windows-msvc
+# 查看本地可用物理卷、Bandizip 探测状态与当前配置
+bftool status
+
+# 跨盘打包备份（默认 .zip + Deflate + Smart Store）
+bftool pack C:\Work\ProjectA --to E:\Backups --prefix work --format zip --level balanced
+
+# 按每个源独立打包为 .tar.zst，仅预览不落盘
+bftool pack C:\DirA C:\DirB --to E:\Backups --format tar-zst --layout per-source --dry-run
+
+# 完整性校验（支持单个包离线自证或整个目标盘目录；--deep 执行流式全量解压重算 SHA-256）
+bftool verify E:\Backups --deep
+bftool verify E:\Backups\work_20261213_100000.zip --deep --bandizip-test
+
+# 安全解压还原（防 Zip Slip + KeepBoth + 落盘逐文件 SHA-256 复验）
+bftool unpack E:\Backups\work_20261213_100000.zip --to D:\Restored
+
+# 查看目标盘历史备份包列表
+bftool history E:\Backups
+```
+
+---
+
+## 构建、测试与安全门禁
+
+需要 Rust/Cargo（MSRV `1.89`）与 Windows MSVC 工具链（`x86_64-pc-windows-msvc`）。
+
+```powershell
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked --target x86_64-pc-windows-msvc -- -D warnings
-.\target\x86_64-pc-windows-msvc\debug\bftool-gui.exe --demo
+cargo test --workspace --all-targets --locked --target x86_64-pc-windows-msvc
+cargo build --workspace --release --locked --target x86_64-pc-windows-msvc
+cargo audit --file Cargo.lock
+python scripts/collect-third-party-notices.py
 ```
 
-Demo 使用独立的纯内存后端；示例数据与速度不代表实际备份。截图模式仅向明确指定的输出目录写入。
+---
 
-## 验证状态
+## 许可证
 
-历史文档中的 344 项测试和 48 张截图属于较早版本，不能作为此候选通过的证据。每次发行须以对应提交的构建、格式、严格 Clippy、安全合成测试及审查证据为准，并同时报告安全排除和平台边界。
-
-Windows 限定的安全测试脚本为 `scripts/test_safe_windows.py`，其排除项必须与结果一并报告，不能声称全量真实卷测试通过。此次不操作真实磁盘、系统设置或账户。真实硬盘/SSD、重解析/热插拔、断电、原生鼠标/DPI 仍需另行验证。新的持有对象复制、元数据和发布操作在 Linux 返回 Unsupported；不声称 Linux 可用或已测试。
-
-核心 API 与 GUI 适配约定见 [接口规范](docs/CORE_FILE_BACKUP_INTERFACE_SPEC.md)。
-
-[MIT License](LICENSE)
-
-
-## Tauri desktop migration candidate
-
-A first complete backup workflow is available in [apps/desktop](apps/desktop/README.md), with [architecture and validation scope](docs/UI_MIGRATION.md). It retains the Rust backup core and existing CLI/egui. The independent frontend/native/bridge locks and desktop CI are separate from the original workspace. This candidate is unsigned and requires WebView2 Runtime; it is not a stable release or a full graphics-compatibility acceptance.
+- 项目代码：[MIT License](LICENSE)
+- 第三方依赖声明：[THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt)（由 `scripts/collect-third-party-notices.py` 根据单一根 `Cargo.lock` 校验生成）

@@ -1,73 +1,57 @@
-//! Actual egui button events and synthetic asynchronous workers. No OS window/volume.
-use std::sync::{Arc, Mutex};
+//! 纯 Rust v2 GUI 完整交互生命周期验收测试（合成 Demo 后端，绝不触碰真实卷）。
+//! 覆盖：四大视图多分辨率/缩放渲染、扫描预览、跨盘打包、安全取消、历史刷新、Fast/Deep 校验、
+//! 安全还原、Bandizip 按钮显隐联动、设置保存以及窗口关闭 Drop 安全收尾。
+
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use bftool_core::config::ConfigSource;
-use bftool_core::reporter::LogLevel;
-use bftool_gui::app::{App, TaskKind, View};
-use bftool_gui::backend::{synthetic_config, Backend};
-use bftool_gui::reporter::ProgressState;
+use bftool_core::archive_backup::{ArchiveOutcome, VerifyMode};
+use bftool_gui::app::{App, CrossVolumeBanner, TaskKind, View};
+use bftool_gui::backend::Backend;
 use eframe::egui;
 
 fn fixture() -> (App, egui::Context) {
-    let mut app = App {
-        backend: Backend::Demo,
-        task_kind: None,
-        view: View::Dashboard,
-        cfg: synthetic_config(),
-        config_source: ConfigSource::Default,
-        logs: Vec::new(),
-        progress: Arc::new(Mutex::new(ProgressState::default())),
-        rx: None,
-        task: None,
-        plan_task: None,
-        file_backup_plan_task: None,
-        find_task: None,
-        task_started: None,
-        last_summary: None,
-        archive_plan: None,
-        archive_plan_inputs: None,
-        archive_ui: Default::default(),
-        drives_cache: None,
-        drives_result: None,
-        find_ui: Default::default(),
-        init_ui: Default::default(),
-        verify_ui: Default::default(),
-        settings_ui: Default::default(),
-        watch_ui: Default::default(),
-        backup_ui: Default::default(),
-        tasks_ui: Default::default(),
-        status_cache: None,
-        screenshot_runner: None,
-    };
-    bftool_gui::screenshot::inject_demo_data(&mut app);
     let ctx = egui::Context::default();
-    let mut fonts = egui::FontDefinitions::default();
-    let family = fonts.families[&egui::FontFamily::Proportional].clone();
-    fonts
-        .families
-        .insert(egui::FontFamily::Name("semibold".into()), family);
-    ctx.set_fonts(fonts);
+    let app = App::build_headless(&ctx, Backend::Demo);
     (app, ctx)
 }
 
-fn frame(app: &mut App, ctx: &egui::Context, events: Vec<egui::Event>) -> egui::FullOutput {
+fn frame_sized(
+    app: &mut App,
+    ctx: &egui::Context,
+    size: egui::Vec2,
+    pixels_per_point: f32,
+    events: Vec<egui::Event>,
+) -> egui::FullOutput {
     assert_eq!(
         app.backend,
         Backend::Demo,
-        "never permit Live services in the event harness"
+        "demo_lifecycle 严禁触碰 Live 后端"
     );
+    ctx.set_pixels_per_point(pixels_per_point);
     ctx.run(
         egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(
-                egui::Pos2::ZERO,
-                egui::vec2(1200.0, 820.0),
-            )),
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
             events,
             ..Default::default()
         },
         |ctx| app.render(ctx),
     )
+}
+
+fn frame(app: &mut App, ctx: &egui::Context, events: Vec<egui::Event>) -> egui::FullOutput {
+    frame_sized(app, ctx, egui::vec2(1280.0, 1100.0), 1.0, events)
+}
+
+fn collect_visible_texts(output: &egui::FullOutput) -> Vec<String> {
+    output
+        .shapes
+        .iter()
+        .filter_map(|s| match &s.shape {
+            egui::epaint::Shape::Text(t) => Some(t.galley.text().to_string()),
+            _ => None,
+        })
+        .collect()
 }
 
 fn click(app: &mut App, ctx: &egui::Context, label: &str) {
@@ -82,7 +66,7 @@ fn click(app: &mut App, ctx: &egui::Context, label: &str) {
             }
             _ => None,
         })
-        .unwrap_or_else(|| panic!("button is not visible: {label}"));
+        .unwrap_or_else(|| panic!("未找到可见按钮文案：{label}"));
     for pressed in [true, false] {
         frame(
             app,
@@ -100,89 +84,167 @@ fn click(app: &mut App, ctx: &egui::Context, label: &str) {
     }
 }
 
-fn idle(app: &mut App, ctx: &egui::Context) {
+fn wait_idle(app: &mut App, ctx: &egui::Context) {
     let deadline = Instant::now() + Duration::from_secs(5);
     while app.is_busy() && Instant::now() < deadline {
         frame(app, ctx, Vec::new());
-        std::thread::sleep(Duration::from_millis(5));
+        std::thread::sleep(Duration::from_millis(8));
     }
-    assert!(!app.is_busy(), "synthetic task did not settle within 5s");
-    assert!(app.rx.is_none());
+    // 再泵一帧确保状态落地
+    frame(app, ctx, Vec::new());
+    assert!(!app.is_busy(), "合成后台任务未在 5s 内收敛");
 }
 
-fn prepare(app: &mut App, ctx: &egui::Context, view: View) {
-    app.view = view;
-    if view == View::Archive {
-        click(app, ctx, "演练 / 刷新计划");
-        idle(app, ctx);
-        assert!(app.archive_plan.is_some());
-    }
-}
-
-fn lifecycle(view: View, kind: TaskKind, label: &str) {
+#[test]
+fn all_four_views_render_cleanly_across_viewports_and_dpi() {
     let (mut app, ctx) = fixture();
-    prepare(&mut app, &ctx, view);
-    click(&mut app, &ctx, label);
-    assert_eq!(app.task_kind, Some(kind));
-    assert!(app.task.is_some());
-    let started = app.task_started;
-    app.logs
-        .push((LogLevel::Info, "first-task-log-owner".into()));
-    click(&mut app, &ctx, label); // Disabled/reentry attempt must preserve original ownership.
-    assert_eq!(app.task_started, started);
-    assert!(app.logs.iter().any(|(_, s)| s == "first-task-log-owner"));
-    app.view = if view == View::Watch {
-        View::Archive
-    } else {
-        View::Watch
-    };
-    frame(&mut app, &ctx, Vec::new());
-    assert_eq!(app.task_kind, Some(kind));
-    click(&mut app, &ctx, "停止任务");
-    idle(&mut app, &ctx);
-    assert!(app
-        .last_summary
-        .as_ref()
-        .unwrap()
-        .starts_with("【演示合成结果】"));
-    if kind == TaskKind::Verify {
-        let report = app.verify_ui.last_report.as_ref().unwrap();
-        assert!(report.cancelled && report.checked == 0);
+    let cases = [
+        (egui::vec2(1180.0, 800.0), 1.0),
+        (egui::vec2(720.0, 560.0), 1.0),
+        (egui::vec2(1180.0, 800.0), 1.5),
+    ];
+    for (size, ppp) in cases {
+        for view in View::PRIMARY {
+            app.view = view;
+            let out = frame_sized(&mut app, &ctx, size, ppp, Vec::new());
+            let texts = collect_visible_texts(&out);
+            assert!(
+                texts.iter().any(|t| t.contains(view.label())),
+                "视图 {:?} 在 {:?} @ {}x 下未渲染标题",
+                view,
+                size,
+                ppp
+            );
+        }
     }
-    if kind == TaskKind::Watch {
-        assert!(app.watch_ui.last_msg.as_ref().unwrap().contains("已取消"));
-    }
-    prepare(&mut app, &ctx, view);
-    click(&mut app, &ctx, label);
-    idle(&mut app, &ctx);
-    if kind == TaskKind::Verify {
-        let report = app.verify_ui.last_report.as_ref().unwrap();
-        assert!(!report.cancelled);
-        assert_eq!((report.checked, report.extra), (152, 1));
-    }
-    if kind == TaskKind::Watch {
-        assert!(app.watch_ui.last_msg.as_ref().unwrap().contains("监视结束"));
-    }
-    prepare(&mut app, &ctx, view);
-    click(&mut app, &ctx, label);
-    assert!(app.task.is_some());
-    let closing = Instant::now();
-    drop(app); // Same App/BackgroundTask Drop path as closing a native window.
+}
+
+#[test]
+fn backup_plan_cancel_complete_and_bandizip_button_visibility() {
+    let (mut app, ctx) = fixture();
+    assert!(matches!(
+        app.backup_ui.cross_volume_banner,
+        CrossVolumeBanner::Ready(_)
+    ));
+
+    // 1. 点击「扫描预览」
+    click(&mut app, &ctx, "扫描预览");
+    wait_idle(&mut app, &ctx);
+    assert!(app.backup_ui.planned.is_some(), "扫描预览应产出计划");
+
+    // 2. 启动「开始打包备份」并测试重入防护与安全取消
+    click(&mut app, &ctx, "开始打包备份");
+    assert_eq!(app.active_task_kind(), Some(TaskKind::RunBackup));
+    // 运行中点击「安全取消」
+    click(&mut app, &ctx, "安全取消");
+    assert!(app.cancel_requested(), "点击安全取消后应立即置位取消标志");
+    wait_idle(&mut app, &ctx);
+    let cancelled = app.backup_ui.last_summary.as_ref().expect("取消后应有摘要");
+    assert_eq!(cancelled.outcome, ArchiveOutcome::Cancelled);
+
+    // 3. 完整跑通一次打包备份并校验 Bandizip 快捷按钮显隐
+    click(&mut app, &ctx, "开始打包备份");
+    wait_idle(&mut app, &ctx);
+    let done = app.backup_ui.last_summary.as_ref().expect("完成后应有摘要");
+    assert_eq!(done.outcome, ArchiveOutcome::Completed);
+
+    // Demo 模式默认检测到 Bandizip，完成卡片应出现「用 Bandizip 打开查看」
+    let out_with_bz = frame(&mut app, &ctx, Vec::new());
+    let texts_with_bz = collect_visible_texts(&out_with_bz);
     assert!(
-        closing.elapsed() < Duration::from_secs(2),
-        "synthetic close did not cancel/join promptly"
+        texts_with_bz
+            .iter()
+            .any(|t| t.contains("用 Bandizip 打开查看")),
+        "检测到 Bandizip 时应展示快捷打开按钮"
+    );
+    click(&mut app, &ctx, "用 Bandizip 打开查看");
+    assert!(
+        app.backup_ui
+            .notice_msg
+            .as_deref()
+            .is_some_and(|m| m.contains("Bandizip")),
+        "点击 Bandizip 打开应记录提示"
+    );
+
+    // 未检测到 Bandizip 时按钮必须隐藏，软件独立运行
+    app.bandizip = None;
+    let out_no_bz = frame(&mut app, &ctx, Vec::new());
+    let texts_no_bz = collect_visible_texts(&out_no_bz);
+    assert!(
+        !texts_no_bz
+            .iter()
+            .any(|t| t.contains("用 Bandizip 打开查看")),
+        "未检测到 Bandizip 时不应渲染 Bandizip 快捷按钮"
     );
 }
 
 #[test]
-fn archive_buttons_reentry_cancel_complete_and_close_with_synthetic_backend() {
-    lifecycle(View::Archive, TaskKind::Archive, "正式备份");
-}
-#[test]
-fn verify_buttons_reentry_cancel_report_and_close_with_synthetic_backend() {
-    lifecycle(View::Verify, TaskKind::Verify, "开始整盘复查");
-}
-#[test]
-fn watch_buttons_reentry_cancel_complete_and_close_with_synthetic_backend() {
-    lifecycle(View::Watch, TaskKind::Watch, "开始监视归档");
+fn history_verify_restore_and_settings_lifecycle_in_demo_mode() {
+    let (mut app, ctx) = fixture();
+
+    // 1. 历史与还原页：刷新、快速校验、深度校验、安全还原
+    app.view = View::History;
+    click(&mut app, &ctx, "刷新历史");
+    wait_idle(&mut app, &ctx);
+    assert!(app.history_ui.records.len() >= 2);
+
+    click(&mut app, &ctx, "快速校验");
+    wait_idle(&mut app, &ctx);
+    let fast_rep = app
+        .history_ui
+        .last_verify
+        .as_ref()
+        .expect("快速校验应返回报告");
+    assert!(fast_rep.ok && fast_rep.mode == VerifyMode::Fast);
+
+    click(&mut app, &ctx, "深度全量解压校验");
+    wait_idle(&mut app, &ctx);
+    let deep_rep = app
+        .history_ui
+        .last_verify
+        .as_ref()
+        .expect("深度校验应返回报告");
+    assert!(deep_rep.ok && deep_rep.mode == VerifyMode::Deep);
+
+    click(&mut app, &ctx, "安全还原到目录");
+    wait_idle(&mut app, &ctx);
+    let rest = app
+        .history_ui
+        .last_restore
+        .as_ref()
+        .expect("安全还原应返回摘要");
+    assert_eq!(rest.files_restored, rest.sha256_verified);
+
+    // 2. 完整性校验页：直接点击开始校验
+    app.view = View::Verify;
+    app.verify_ui.target_path_text = r"E:\Backups\backup_20261213_093000.zip".into();
+    click(&mut app, &ctx, "开始完整性校验");
+    wait_idle(&mut app, &ctx);
+    assert_eq!(app.verify_ui.reports.len(), 1);
+    assert!(app.verify_ui.reports[0].ok);
+
+    // 3. 设置页：修改前缀并保存，验证同步到备份页
+    app.view = View::Settings;
+    app.settings_ui.name_prefix = "nightly".into();
+    click(&mut app, &ctx, "保存配置");
+    assert_eq!(app.backup_ui.name_prefix, "nightly");
+    assert!(
+        app.settings_ui
+            .status_msg
+            .as_ref()
+            .is_some_and(|(ok, _)| *ok),
+        "保存设置应显示成功状态"
+    );
+
+    // 4. 关闭窗口 Drop 时，进行中的写任务必须迅速取消并安全 join
+    app.view = View::Backup;
+    app.set_target_dir(PathBuf::from(r"E:\Backups"));
+    app.start_run_backup();
+    assert_eq!(app.active_task_kind(), Some(TaskKind::RunBackup));
+    let t0 = Instant::now();
+    drop(app);
+    assert!(
+        t0.elapsed() < Duration::from_secs(2),
+        "关闭窗口 Drop 未在 2s 内取消并 join 写任务"
+    );
 }
